@@ -41,8 +41,10 @@ def patient_detail(request, patient_id):
     has_cbct = False
     try:
         raw_cbct = patient.get_cbct_raw_file()
-        if raw_cbct and os.path.exists(raw_cbct.file_path):
-            has_cbct = True
+        if raw_cbct:
+            from common.file_access import exists as file_exists
+            if file_exists(raw_cbct.file_path):
+                has_cbct = True
         elif patient.cbct:  # Fallback to old field
             has_cbct = True
     except:

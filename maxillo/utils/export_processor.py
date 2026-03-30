@@ -3,10 +3,15 @@ import os
 import zipfile
 import logging
 import threading
+import tempfile
 from pathlib import Path
 from django.conf import settings
 from django.utils import timezone
 from django.db import models
+
+from common.file_access import exists as artifact_exists
+from common.file_access import iter_bytes as iter_artifact_bytes
+from common.object_storage import get_object_storage
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +158,9 @@ class ExportProcessor:
                         else:
                             modality_slug = None
                     
-                    logger.debug(f"    Modality slug: {modality_slug}, file_path: {file_reg.file_path}, exists: {os.path.exists(file_reg.file_path) if file_reg.file_path else False}")
+                    logger.debug(
+                        f"    Modality slug: {modality_slug}, file_path: {file_reg.file_path}, exists: {artifact_exists(file_reg.file_path) if file_reg.file_path else False}"
+                    )
                     
                     # Special handling for CBCT processed: files are stored in metadata['files']
                     if file_reg.file_type == 'cbct_processed' and file_reg.metadata and 'files' in file_reg.metadata:
@@ -162,7 +169,7 @@ class ExportProcessor:
                         for file_type_key, file_data in cbct_files.items():
                             if isinstance(file_data, dict) and 'path' in file_data:
                                 file_path = file_data['path']
-                                if os.path.exists(file_path):
+                                if artifact_exists(file_path):
                                     files_to_export.append({
                                         'type': 'file',
                                         'patient': patient,
@@ -176,7 +183,7 @@ class ExportProcessor:
                                     total_size += file_size
                                 else:
                                     logger.warning(f"CBCT processed file not found: {file_path}")
-                    elif file_reg.file_path and os.path.exists(file_reg.file_path):
+                    elif file_reg.file_path and artifact_exists(file_reg.file_path):
                         # Standard single-file export
                         logger.info(f"  Adding file: {file_reg.file_type} (modality: {modality_slug}) from {file_reg.file_path}")
                         files_to_export.append({
@@ -186,7 +193,7 @@ class ExportProcessor:
                             'path': file_reg.file_path,
                             'modality_slug': modality_slug,
                         })
-                        total_size += file_reg.file_size
+                        total_size += int(file_reg.file_size or 0)
                     elif not file_reg.file_path:
                         logger.warning(f"FileRegistry {file_reg.id} ({file_reg.file_type}) has no file_path and no metadata files")
                     else:
@@ -277,7 +284,7 @@ class ExportProcessor:
                         file_reg = file_info['file_registry']
                         source_path = file_info['path']
                         
-                        if not os.path.exists(source_path):
+                        if not artifact_exists(source_path):
                             logger.warning(f"Skipping missing file: {source_path}")
                             continue
                         
@@ -302,13 +309,15 @@ class ExportProcessor:
                                 filename = cbct_filename_map.get(cbct_file_type, os.path.basename(source_path))
                         else:
                             # Standard filename from path
-                            filename = os.path.basename(source_path)
+                            filename = os.path.basename((source_path or '').rstrip('/')) or 'file'
                         
                         # Create destination path: patient_folder/modality/filename
                         dest_path = f"{patient_folder}/{modality_slug}/{filename}"
                         
                         try:
-                            zipf.write(source_path, dest_path)
+                            with zipf.open(dest_path, mode='w', force_zip64=True) as zf:
+                                for chunk in iter_artifact_bytes(source_path):
+                                    zf.write(chunk)
                         except Exception as e:
                             logger.error(f"Error adding file {source_path} to ZIP: {e}")
                 
@@ -346,27 +355,35 @@ class ExportProcessor:
                 self.export.mark_failed('No files found for the selected patients and modalities.')
                 return
             
-            # Create export directory in /dataset/exports
-            dataset_path = getattr(settings, 'DATASET_PATH', '/dataset')
-            export_dir = Path(dataset_path) / 'exports'
-            try:
-                os.makedirs(export_dir, exist_ok=True)
-            except (PermissionError, OSError) as e:
-                raise Exception(f"Cannot create export directory {export_dir}: {e}")
-            
             # Generate filename
             timestamp = timezone.now().strftime('%Y%m%d_%H%M%S')
             filename = f"export_{self.export.id}_{timestamp}.zip"
-            export_path = export_dir / filename
-            
-            # Create ZIP
-            actual_size = self.create_zip(files_to_export, str(export_path))
-            
-            # Update export with results
-            self.export.mark_completed(
-                file_path=str(export_path),
-                file_size=actual_size
-            )
+
+            storage = get_object_storage()
+            storage_key = f"exports/{filename}"
+
+            with tempfile.TemporaryDirectory(prefix='tf_export_') as tmpdir:
+                export_path = os.path.join(tmpdir, filename)
+
+                # Create ZIP locally
+                actual_size = self.create_zip(files_to_export, str(export_path))
+
+                # Upload ZIP to object storage
+                storage.upload_file(
+                    export_path,
+                    key=storage_key,
+                    content_type='application/zip',
+                    metadata={
+                        'export_id': str(self.export.id),
+                        'user_id': str(getattr(self.export, 'user_id', '') or ''),
+                    },
+                )
+
+                # Update export with results
+                self.export.mark_completed(
+                    file_path=storage_key,
+                    file_size=actual_size,
+                )
             
             logger.info(f"Export {self.export.id} completed successfully. Size: {actual_size} bytes")
             

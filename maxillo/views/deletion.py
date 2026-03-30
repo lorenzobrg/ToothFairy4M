@@ -73,13 +73,37 @@ def delete_patient(request, patient_id):
                 
         # Delete from FileRegistry
         from common.models import FileRegistry
+        from common.object_storage import get_object_storage
+
+        def _delete_path_or_key(path_or_key: str):
+            if not path_or_key:
+                return
+            if path_or_key.startswith('/'):
+                if os.path.exists(path_or_key):
+                    os.remove(path_or_key)
+                return
+            get_object_storage().delete(path_or_key)
+
+        def _delete_file_registry_entry(entry: FileRegistry):
+            try:
+                _delete_path_or_key(getattr(entry, 'file_path', None))
+            except Exception:
+                pass
+            try:
+                files_meta = (entry.metadata or {}).get('files')
+                if isinstance(files_meta, dict):
+                    for v in files_meta.values():
+                        if isinstance(v, dict) and v.get('path'):
+                            _delete_path_or_key(v['path'])
+                elif isinstance(files_meta, list):
+                    for v in files_meta:
+                        if isinstance(v, dict) and v.get('path'):
+                            _delete_path_or_key(v['path'])
+            except Exception:
+                pass
         file_entries = FileRegistry.objects.filter(patient=patient)
         for entry in file_entries:
-            try:
-                if os.path.exists(entry.file_path):
-                    os.remove(entry.file_path)
-            except:
-                pass
+            _delete_file_registry_entry(entry)
         file_entries.delete()
         
         # Delete voice captions and their files
@@ -87,11 +111,7 @@ def delete_patient(request, patient_id):
             # Delete associated files
             voice_files = FileRegistry.objects.filter(voice_caption=voice_caption)
             for file_entry in voice_files:
-                try:
-                    if os.path.exists(file_entry.file_path):
-                        os.remove(file_entry.file_path)
-                except:
-                    pass
+                _delete_file_registry_entry(file_entry)
             voice_files.delete()
             
         # Delete the scan pair (this is the Patient instance; cascades classifications, voice captions, etc.)
@@ -174,13 +194,37 @@ def bulk_delete_patients(request):
                         
                 # Delete from FileRegistry
                 from common.models import FileRegistry
+                from common.object_storage import get_object_storage
+
+                def _delete_path_or_key(path_or_key: str):
+                    if not path_or_key:
+                        return
+                    if path_or_key.startswith('/'):
+                        if os.path.exists(path_or_key):
+                            os.remove(path_or_key)
+                        return
+                    get_object_storage().delete(path_or_key)
+
+                def _delete_file_registry_entry(entry: FileRegistry):
+                    try:
+                        _delete_path_or_key(getattr(entry, 'file_path', None))
+                    except Exception:
+                        pass
+                    try:
+                        files_meta = (entry.metadata or {}).get('files')
+                        if isinstance(files_meta, dict):
+                            for v in files_meta.values():
+                                if isinstance(v, dict) and v.get('path'):
+                                    _delete_path_or_key(v['path'])
+                        elif isinstance(files_meta, list):
+                            for v in files_meta:
+                                if isinstance(v, dict) and v.get('path'):
+                                    _delete_path_or_key(v['path'])
+                    except Exception:
+                        pass
                 file_entries = FileRegistry.objects.filter(patient=scan_pair)
                 for entry in file_entries:
-                    try:
-                        if os.path.exists(entry.file_path):
-                            os.remove(entry.file_path)
-                    except:
-                        pass
+                    _delete_file_registry_entry(entry)
                 file_entries.delete()
                 
                 # Delete voice captions and their files
@@ -188,11 +232,7 @@ def bulk_delete_patients(request):
                     # Delete associated files
                     voice_files = FileRegistry.objects.filter(voice_caption=voice_caption)
                     for file_entry in voice_files:
-                        try:
-                            if os.path.exists(file_entry.file_path):
-                                os.remove(file_entry.file_path)
-                        except:
-                            pass
+                        _delete_file_registry_entry(file_entry)
                     voice_files.delete()
                     
                 # Delete the scan pair (this is the Patient instance; cascades classifications, voice captions, etc.)

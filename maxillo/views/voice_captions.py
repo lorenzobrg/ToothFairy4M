@@ -60,11 +60,13 @@ def upload_voice_caption(request, patient_id):
         # Get audio file URL from FileRegistry
         audio_file = voice_caption.get_audio_file()
         audio_url = None
-        if audio_file and os.path.exists(audio_file.file_path):
-            audio_url = f'/api/processing/files/serve/{audio_file.id}/'
-            # Ensure HTTPS for audio URLs too
-            if request.is_secure():
-                audio_url = f'https://{request.get_host()}{audio_url}'
+        if audio_file:
+            from common.file_access import exists as file_exists
+            if file_exists(audio_file.file_path):
+                audio_url = f'/api/processing/files/serve/{audio_file.id}/'
+                # Ensure HTTPS for audio URLs too
+                if request.is_secure():
+                    audio_url = f'https://{request.get_host()}{audio_url}'
         
         return JsonResponse({
             'success': True,

@@ -6,13 +6,16 @@ services:
     container_name: web${DOCKER_SUFFIX:+-${DOCKER_SUFFIX}}
     volumes:
       - .:/app
-      - /dataset:/dataset
     command: /app/entrypoint.sh
     ports:
       - "${WEB_EXTERNAL_PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_started
+      minio:
+        condition: service_started
     environment:
       VIRTUAL_HOST: ${DOMAIN:-}
       LETSENCRYPT_HOST: ${DOMAIN:-}
@@ -20,6 +23,48 @@ services:
     env_file:
       - .env
     user: "${UID:-1000}:${GID:-1000}"
+    restart: unless-stopped
+    networks:
+      - proxy-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis${DOCKER_SUFFIX:+-${DOCKER_SUFFIX}}
+    restart: unless-stopped
+    networks:
+      - proxy-net
+
+  minio:
+    image: minio/minio:RELEASE.2025-01-20T14-49-07Z
+    container_name: minio${DOCKER_SUFFIX:+-${DOCKER_SUFFIX}}
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "${MINIO_EXTERNAL_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_EXTERNAL_PORT:-9001}:9001"
+    restart: unless-stopped
+    networks:
+      - proxy-net
+
+  celery:
+    build: .
+    container_name: celery${DOCKER_SUFFIX:+-${DOCKER_SUFFIX}}
+    command: python -m celery -A toothfairy.celery worker -l info -Q runner,celery
+    env_file:
+      - .env
+    depends_on:
+      redis:
+        condition: service_started
+      db:
+        condition: service_healthy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "${DOCKER_GID:-999}"
     restart: unless-stopped
     networks:
       - proxy-net
@@ -48,7 +93,7 @@ services:
 
 volumes:
   mysql_data:
+  minio_data:
 
 networks:
   proxy-net:
-    external: true

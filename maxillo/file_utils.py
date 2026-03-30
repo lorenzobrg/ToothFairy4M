@@ -1,6 +1,6 @@
 import os
-import shutil
 import hashlib
+import contextlib
 import logging
 import traceback
 from pathlib import Path
@@ -12,13 +12,12 @@ from common.models import Project
 import json
 import zipfile
 import tarfile
+import tempfile
 
 # Get logger for this module
 logger = logging.getLogger(__name__)
 
-
-from django.conf import settings
-DATASET_ROOT = settings.DATASET_PATH
+from common.object_storage import get_object_storage
 
 
 def get_file_type_for_modality(modality_slug, is_processed=False, file_format=None, subtype=None):
@@ -103,22 +102,6 @@ def _project_slug_from_patient(patient: Patient) -> str:
     return getattr(project, 'slug', None) or slugify(getattr(project, 'name', 'default') or 'default')
 
 
-def _raw_dir_for(patient: Patient, modality_slug: str) -> str:
-    project_slug = _project_slug_from_patient(patient)
-    return os.path.join(DATASET_ROOT, project_slug, 'raw', modality_slug)
-
-
-def _processed_dir_for(patient: Patient, modality_slug: str) -> str:
-    project_slug = _project_slug_from_patient(patient)
-    return os.path.join(DATASET_ROOT, project_slug, 'processed', modality_slug)
-
-
-def ensure_directories(paths: list[str]):
-    """Ensure provided directories exist"""
-    for dir_path in paths:
-        os.makedirs(dir_path, exist_ok=True)
-
-
 def calculate_file_hash(file_path):
     """Calculate SHA256 hash of a file"""
     hash_sha256 = hashlib.sha256()
@@ -126,6 +109,45 @@ def calculate_file_hash(file_path):
         for chunk in iter(lambda: f.read(4096), b""):
             hash_sha256.update(chunk)
     return hash_sha256.hexdigest()
+
+
+def _raw_key_prefix_for(patient: Patient, modality_slug: str) -> str:
+    project_slug = _project_slug_from_patient(patient)
+    return f"{project_slug}/raw/{modality_slug}".strip('/')
+
+
+def _processed_key_prefix_for(patient: Patient, modality_slug: str) -> str:
+    project_slug = _project_slug_from_patient(patient)
+    return f"{project_slug}/processed/{modality_slug}".strip('/')
+
+
+def _sanitize_relpath(p: str) -> str:
+    p = (p or '').lstrip('/').replace('\\', '/')
+    parts = [seg for seg in p.split('/') if seg and seg not in {'.', '..'}]
+    return '/'.join(parts)
+
+
+def _upload_uploaded_file_to_storage(*, key: str, uploaded_file) -> tuple[str, int, str]:
+    """Upload an UploadedFile to object storage, returning (key, size, sha256)."""
+    storage = get_object_storage()
+
+    fd, tmp_path = tempfile.mkstemp(prefix="tf_upload_")
+    os.close(fd)
+    try:
+        # Stream to temp to compute hash and size without holding in memory
+        hash_sha256 = hashlib.sha256()
+        size = 0
+        with open(tmp_path, 'wb+') as destination:
+            for chunk in uploaded_file.chunks():
+                destination.write(chunk)
+                hash_sha256.update(chunk)
+                size += len(chunk)
+
+        storage.upload_file(tmp_path, key=key)
+        return key, size, hash_sha256.hexdigest()
+    finally:
+        with contextlib.suppress(Exception):
+            os.remove(tmp_path)
 def _detect_extension_and_format(filename_lower: str):
     if filename_lower.endswith('.nii.gz'):
         return '.nii.gz', 'nifti_compressed'
@@ -162,18 +184,13 @@ def save_generic_modality_file(patient: Patient, modality_slug: str, uploaded_fi
     - A FileRegistry entry is created with modality set, and subtype left blank
     - A Job is created with modality_slug and input_file_path
     """
-    raw_dir = _raw_dir_for(patient, modality_slug)
-    processed_dir = _processed_dir_for(patient, modality_slug)
-    ensure_directories([raw_dir, processed_dir])
     original_name = uploaded_file.name
     extension, file_format = _detect_extension_and_format(original_name.lower())
     filename = f"{modality_slug}_patient_{patient.patient_id}{extension}"
-    file_path = os.path.join(raw_dir, filename)
-    with open(file_path, 'wb+') as destination:
-        for chunk in uploaded_file.chunks():
-            destination.write(chunk)
-    file_hash = calculate_file_hash(file_path)
-    file_size = os.path.getsize(file_path)
+
+    key_prefix = _raw_key_prefix_for(patient, modality_slug)
+    key = f"{key_prefix}/{filename}"
+    key, file_size, file_hash = _upload_uploaded_file_to_storage(key=key, uploaded_file=uploaded_file)
     # Resolve modality FK for FileRegistry
     modality_fk = None
     try:
@@ -187,7 +204,7 @@ def save_generic_modality_file(patient: Patient, modality_slug: str, uploaded_fi
     try:
         fr = FileRegistry.objects.create(
             file_type=file_type,
-            file_path=file_path,
+            file_path=key,
             file_size=file_size,
             file_hash=file_hash,
             patient=patient,
@@ -214,11 +231,11 @@ def save_generic_modality_file(patient: Patient, modality_slug: str, uploaded_fi
             job_obj = Job.objects.create(
                 modality_slug=modality_slug,
                 patient=patient,
-                input_file_path=file_path,
+                input_file_path=key,
                 status='completed',
                 output_files={
                     'input_format': file_format,
-                    'file_path': file_path
+                    'file_path': key
                 }
             )
             job_obj.started_at = timezone.now()
@@ -229,7 +246,7 @@ def save_generic_modality_file(patient: Patient, modality_slug: str, uploaded_fi
             job_obj = Job.objects.create(
                 modality_slug=modality_slug,
                 patient=patient,
-                input_file_path=file_path,
+                input_file_path=key,
                 status='pending',
                 output_files={
                     'input_format': file_format,
@@ -246,24 +263,26 @@ def save_generic_modality_folder(patient: Patient, modality_slug: str, folder_fi
     """Save a folder upload for an arbitrary modality slug and create a Job.
     Similar to save_cbct_folder_to_dataset but generic and sets FileRegistry.modality.
     """
-    raw_dir = _raw_dir_for(patient, modality_slug)
-    processed_dir = _processed_dir_for(patient, modality_slug)
-    ensure_directories([raw_dir, processed_dir])
+    base_prefix = f"{_raw_key_prefix_for(patient, modality_slug)}/{modality_slug}_patient_{patient.patient_id}_folder"
     saved_files = []
+    total_size = 0
+
     for f in folder_files:
-        # Preserve relative filenames where possible
-        base = os.path.basename(getattr(f, 'name', 'file'))
-        dest = os.path.join(raw_dir, base)
-        with open(dest, 'wb+') as destination:
-            for chunk in f.chunks():
-                destination.write(chunk)
-        saved_files.append(dest)
-    # Create one FileRegistry entry summarizing folder upload
-    summary_path = os.path.join(raw_dir, f"{modality_slug}_patient_{patient.patient_id}_folder.txt")
-    with open(summary_path, 'w') as s:
-        s.write('\n'.join(saved_files[:50]))
-    file_hash = calculate_file_hash(summary_path)
-    file_size = os.path.getsize(summary_path)
+        rel = _sanitize_relpath(getattr(f, 'name', 'file'))
+        obj_key = f"{base_prefix}/{rel}" if rel else f"{base_prefix}/file"
+        obj_key, file_size, file_hash = _upload_uploaded_file_to_storage(key=obj_key, uploaded_file=f)
+        total_size += file_size
+        saved_files.append({
+            'name': getattr(f, 'name', 'file'),
+            'path': obj_key,
+            'size': file_size,
+            'hash': file_hash,
+        })
+
+    combined_hashes = ''.join(f.get('hash', '') for f in saved_files)
+    hash_sha256 = hashlib.sha256()
+    hash_sha256.update(combined_hashes.encode())
+    folder_hash = hash_sha256.hexdigest()
     modality_fk = None
     try:
         from common.models import Modality as _Modality
@@ -276,9 +295,9 @@ def save_generic_modality_folder(patient: Patient, modality_slug: str, folder_fi
     try:
         fr = FileRegistry.objects.create(
             file_type=folder_file_type,
-            file_path=summary_path,
-            file_size=file_size,
-            file_hash=file_hash,
+            file_path=base_prefix,
+            file_size=total_size,
+            file_hash=folder_hash,
             patient=patient,
             modality=modality_fk,
             metadata={
@@ -286,6 +305,7 @@ def save_generic_modality_folder(patient: Patient, modality_slug: str, folder_fi
                 'input_type': 'folder',
                 'file_count': len(saved_files),
                 'modality_slug': modality_slug,
+                'files': saved_files,
             }
         )
     except Exception:
@@ -294,10 +314,12 @@ def save_generic_modality_folder(patient: Patient, modality_slug: str, folder_fi
     job = Job.objects.create(
         modality_slug=modality_slug,
         patient=patient,
-        input_file_path=summary_path,
+        input_file_path=base_prefix,
+        status='pending',
         output_files={
             'input_type': 'folder',
             'file_count': len(saved_files),
+            'input_files': [f.get('path') for f in saved_files if isinstance(f, dict)],
             'expected_outputs': []
         }
     )
@@ -317,10 +339,6 @@ def save_cbct_to_dataset(patient_or_legacy, cbct_file):
         tuple: (file_path, processing_job)
     """
     patient = _get_patient(patient_or_legacy)
-    raw_dir = _raw_dir_for(patient, 'cbct')
-    processed_dir = _processed_dir_for(patient, 'cbct')
-    ensure_directories([raw_dir, processed_dir])
-    
     original_name = cbct_file.name
     filename_lower = original_name.lower()
     if filename_lower.endswith('.nii.gz'):
@@ -367,10 +385,9 @@ def save_cbct_to_dataset(patient_or_legacy, cbct_file):
     base_filename = f"cbct_patient_{patient.patient_id}"
     if extension == '':  # Special case for DICOMDIR
         filename = 'DICOMDIR'
-        file_path = os.path.join(raw_dir, f"{base_filename}_DICOMDIR")
+        filename = f"{base_filename}_DICOMDIR"
     else:
         filename = f"{base_filename}{extension}"
-        file_path = os.path.join(raw_dir, filename)
     
     # Clean up existing CBCT files and registry entries for this patient
     cbct_raw_type = get_file_type_for_modality('cbct', is_processed=False)
@@ -380,14 +397,9 @@ def save_cbct_to_dataset(patient_or_legacy, cbct_file):
     # Also clean up any existing processed CBCT files
     existing_processed_files = FileRegistry.objects.filter(patient=patient, file_type=cbct_processed_type)
     
-    # Save file to dataset directory
-    with open(file_path, 'wb+') as destination:
-        for chunk in cbct_file.chunks():
-            destination.write(chunk)
-    
-    # Calculate file hash and size
-    file_hash = calculate_file_hash(file_path)
-    file_size = os.path.getsize(file_path)
+    raw_prefix = _raw_key_prefix_for(patient, 'cbct')
+    key = f"{raw_prefix}/{filename}"
+    key, file_size, file_hash = _upload_uploaded_file_to_storage(key=key, uploaded_file=cbct_file)
     modality_fk = None
     try:
         from common.models import Modality as _Modality
@@ -397,7 +409,7 @@ def save_cbct_to_dataset(patient_or_legacy, cbct_file):
     # Create file registry entry with format metadata
     file_registry = FileRegistry.objects.create(
         file_type=get_file_type_for_modality('cbct', is_processed=False),
-        file_path=file_path,
+        file_path=key,
         file_size=file_size,
         file_hash=file_hash,
         patient=patient,
@@ -414,7 +426,7 @@ def save_cbct_to_dataset(patient_or_legacy, cbct_file):
     processing_job = Job.objects.create(
         modality_slug='cbct',
         patient=patient,
-        input_file_path=file_path,
+        input_file_path=key,
         output_files={
             'input_format': file_format,
             'expected_outputs': [
@@ -425,7 +437,7 @@ def save_cbct_to_dataset(patient_or_legacy, cbct_file):
         }
     )
     
-    return file_path, processing_job
+    return key, processing_job
 
 
 def save_cbct_folder_to_dataset(patient_or_legacy, folder_files):
@@ -442,47 +454,30 @@ def save_cbct_folder_to_dataset(patient_or_legacy, folder_files):
     from .models import validate_cbct_folder
     
     patient = _get_patient(patient_or_legacy)
-    raw_dir = _raw_dir_for(patient, 'cbct')
-    processed_dir = _processed_dir_for(patient, 'cbct')
-    ensure_directories([raw_dir, processed_dir])
-    
     # Validate folder contents
     valid_files = validate_cbct_folder(folder_files)
     
-    # Create a folder for this CBCT dataset
-    base_filename = f"cbct_patient_{patient.patient_id}_folder"
-    folder_path = os.path.join(raw_dir, base_filename)
+    # Create a prefix for this CBCT dataset folder
+    base_prefix = f"{_raw_key_prefix_for(patient, 'cbct')}/cbct_patient_{patient.patient_id}_folder"
     
     # Clean up existing CBCT files and registry entries for this patient
     cbct_raw_type = get_file_type_for_modality('cbct', is_processed=False)
     existing_raw_files = FileRegistry.objects.filter(patient=patient, file_type=cbct_raw_type)
-    
-    # Create the new folder
-    os.makedirs(folder_path, exist_ok=True)
     
     # Save all valid files to the folder
     saved_files = []
     total_size = 0
     
     for file in valid_files:
-        # Preserve original filename
-        file_path = os.path.join(folder_path, file.name)
-        
-        # Create subdirectories if needed (preserve folder structure)
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        
-        # Save file
-        with open(file_path, 'wb+') as destination:
-            for chunk in file.chunks():
-                destination.write(chunk)
-        
-        file_size = os.path.getsize(file_path)
-        file_hash = calculate_file_hash(file_path)
+        rel = _sanitize_relpath(getattr(file, 'name', 'file'))
+        obj_key = f"{base_prefix}/{rel}" if rel else f"{base_prefix}/file"
+
+        obj_key, file_size, file_hash = _upload_uploaded_file_to_storage(key=obj_key, uploaded_file=file)
         total_size += file_size
         
         saved_files.append({
             'name': file.name,
-            'path': file_path,
+            'path': obj_key,
             'size': file_size,
             'hash': file_hash
         })
@@ -496,7 +491,7 @@ def save_cbct_folder_to_dataset(patient_or_legacy, folder_files):
     # Create file registry entry for the folder
     file_registry = FileRegistry.objects.create(
         file_type=get_file_type_for_modality('cbct', is_processed=False),
-        file_path=folder_path,  # Path to folder
+        file_path=base_prefix,  # Object prefix
         file_size=total_size,
         file_hash=folder_hash,
         patient=patient,
@@ -513,11 +508,12 @@ def save_cbct_folder_to_dataset(patient_or_legacy, folder_files):
     processing_job = Job.objects.create(
         modality_slug='cbct',
         patient=patient,
-        input_file_path=folder_path,  # Pass folder path
+        input_file_path=base_prefix,  # Pass object prefix
         output_files={
             'input_format': 'dicom_folder',
             'input_type': 'folder',
             'file_count': len(saved_files),
+            'input_files': [f.get('path') for f in saved_files if isinstance(f, dict)],
             'expected_outputs': [
                 'volume_nifti',
                 'panoramic_view',
@@ -525,8 +521,8 @@ def save_cbct_folder_to_dataset(patient_or_legacy, folder_files):
             ]
         }
     )
-    
-    return folder_path, processing_job
+
+    return base_prefix, processing_job
 
 
 def save_ios_to_dataset(patient_or_legacy, upper_file=None, lower_file=None):
@@ -542,25 +538,15 @@ def save_ios_to_dataset(patient_or_legacy, upper_file=None, lower_file=None):
         dict: {'files': [...], 'processing_job': job}
     """
     patient = _get_patient(patient_or_legacy)
-    raw_dir = _raw_dir_for(patient, 'ios')
-    processed_dir = _processed_dir_for(patient, 'ios')
-    bite_proc_dir = _processed_dir_for(patient, 'bite')
-    ensure_directories([raw_dir, processed_dir, bite_proc_dir])
-    
     saved_files = []
     file_registries = []
     
     # Save upper scan if provided
     if upper_file:
         filename = f"ios_upper_patient_{patient.patient_id}.stl"
-        file_path = os.path.join(raw_dir, filename)
-        
-        with open(file_path, 'wb+') as destination:
-            for chunk in upper_file.chunks():
-                destination.write(chunk)
-        
-        file_hash = calculate_file_hash(file_path)
-        file_size = os.path.getsize(file_path)
+        raw_prefix = _raw_key_prefix_for(patient, 'ios')
+        key = f"{raw_prefix}/{filename}"
+        key, file_size, file_hash = _upload_uploaded_file_to_storage(key=key, uploaded_file=upper_file)
         modality_fk = None
         try:
             from common.models import Modality as _Modality
@@ -569,7 +555,7 @@ def save_ios_to_dataset(patient_or_legacy, upper_file=None, lower_file=None):
             modality_fk = None
         file_registry = FileRegistry.objects.create(
             file_type=get_file_type_for_modality('ios', is_processed=False, subtype='upper'),
-            file_path=file_path,
+            file_path=key,
             file_size=file_size,
             file_hash=file_hash,
             patient=patient,
@@ -580,24 +566,19 @@ def save_ios_to_dataset(patient_or_legacy, upper_file=None, lower_file=None):
             }
         )
         
-        saved_files.append(('upper', file_path))
+        saved_files.append(('upper', key))
         file_registries.append(file_registry)
     
     # Save lower scan if provided  
     if lower_file:
         filename = f"ios_lower_patient_{patient.patient_id}.stl"
-        file_path = os.path.join(raw_dir, filename)
-        
-        with open(file_path, 'wb+') as destination:
-            for chunk in lower_file.chunks():
-                destination.write(chunk)
-        
-        file_hash = calculate_file_hash(file_path)
-        file_size = os.path.getsize(file_path)
+        raw_prefix = _raw_key_prefix_for(patient, 'ios')
+        key = f"{raw_prefix}/{filename}"
+        key, file_size, file_hash = _upload_uploaded_file_to_storage(key=key, uploaded_file=lower_file)
         
         file_registry = FileRegistry.objects.create(
             file_type=get_file_type_for_modality('ios', is_processed=False, subtype='lower'),
-            file_path=file_path,
+            file_path=key,
             file_size=file_size,
             file_hash=file_hash,
             patient=patient,
@@ -607,7 +588,7 @@ def save_ios_to_dataset(patient_or_legacy, upper_file=None, lower_file=None):
             }
         )
         
-        saved_files.append(('lower', file_path))
+        saved_files.append(('lower', key))
         file_registries.append(file_registry)
     
     # Create processing job if we have files
@@ -650,7 +631,6 @@ def save_ios_to_dataset(patient_or_legacy, upper_file=None, lower_file=None):
                 input_file_path=f"Waiting for IOS Job #{processing_job.id} to complete",
                 priority=processing_job.priority,
                 output_files={
-                    'output_dir': bite_proc_dir,
                     'expected_outputs': ['*_bite_classification_results.json'],
                     'depends_on_ios_job': processing_job.id,
                     'ios_job_id': processing_job.id
@@ -682,29 +662,18 @@ def save_audio_to_dataset(voice_caption, audio_file):
         tuple: (file_path, processing_job)
     """
     patient = _get_patient(voice_caption)
-    raw_dir = _raw_dir_for(patient, 'audio')
-    processed_dir = _processed_dir_for(patient, 'audio')
-    ensure_directories([raw_dir, processed_dir])
-    
     # Generate filename: audio_voice_{id}_patient_{patient_id}.webm
     original_name = audio_file.name
     extension = Path(original_name).suffix or '.webm'
     filename = f"audio_voice_{voice_caption.id}_patient_{patient.patient_id}{extension}"
-    file_path = os.path.join(raw_dir, filename)
-    
-    # Save file to dataset directory
-    with open(file_path, 'wb+') as destination:
-        for chunk in audio_file.chunks():
-            destination.write(chunk)
-    
-    # Calculate file hash and size
-    file_hash = calculate_file_hash(file_path)
-    file_size = os.path.getsize(file_path)
+    raw_prefix = _raw_key_prefix_for(patient, 'audio')
+    key = f"{raw_prefix}/{filename}"
+    key, file_size, file_hash = _upload_uploaded_file_to_storage(key=key, uploaded_file=audio_file)
     
     # Create file registry entry
     file_registry = FileRegistry.objects.create(
         file_type=get_file_type_for_modality('audio', is_processed=False),
-        file_path=file_path,
+        file_path=key,
         file_size=file_size,
         file_hash=file_hash,
         voice_caption=voice_caption,
@@ -722,10 +691,10 @@ def save_audio_to_dataset(voice_caption, audio_file):
         modality_slug='audio',
         voice_caption=voice_caption,
         patient=patient,
-        input_file_path=file_path,
+        input_file_path=key,
     )
-    
-    return file_path, processing_job
+
+    return key, processing_job
 
 
 def save_rgb_images_to_dataset(patient_or_legacy, images):
@@ -739,9 +708,6 @@ def save_rgb_images_to_dataset(patient_or_legacy, images):
         tuple(list[FileRegistry], list[dict]): (saved_entries, errors)
     """
     patient = _get_patient(patient_or_legacy)
-    raw_dir = _raw_dir_for(patient, 'rgb')
-    ensure_directories([raw_dir])
-
     saved_entries = []
     errors = []
 
@@ -760,18 +726,13 @@ def save_rgb_images_to_dataset(patient_or_legacy, images):
             label = getattr(img, 'label', '') or ''
 
             filename = f"rgb_{patient.patient_id}_{timezone.now().strftime('%Y%m%d_%H%M%S')}_{idx}{ext}"
-            file_path = os.path.join(raw_dir, filename)
-
-            with open(file_path, 'wb+') as destination:
-                for chunk in img.chunks():
-                    destination.write(chunk)
-
-            file_hash = calculate_file_hash(file_path)
-            file_size = os.path.getsize(file_path)
+            raw_prefix = _raw_key_prefix_for(patient, 'rgb')
+            key = f"{raw_prefix}/{filename}"
+            key, file_size, file_hash = _upload_uploaded_file_to_storage(key=key, uploaded_file=img)
 
             entry = FileRegistry.objects.create(
                 file_type=get_file_type_for_modality('rgb', is_processed=False, file_format=ext),
-                file_path=file_path,
+                file_path=key,
                 file_size=file_size,
                 file_hash=file_hash,
                 patient=patient,
@@ -795,10 +756,6 @@ def save_intraoral_photos_to_dataset(patient_or_legacy, images):
     errors is a list of error messages for failed uploads, and job is the processing job.
     """
     patient = _get_patient(patient_or_legacy)
-    raw_dir = _raw_dir_for(patient, 'intraoral')
-    processed_dir = _processed_dir_for(patient, 'intraoral')
-    ensure_directories([raw_dir, processed_dir])
-    
     saved_entries = []
     errors = []
     saved_files = []
@@ -817,18 +774,13 @@ def save_intraoral_photos_to_dataset(patient_or_legacy, images):
             ext = os.path.splitext(original_name)[1].lower() or '.jpg'
             
             filename = f"intraoral_{idx + 1}_patient_{patient.patient_id}{ext}"
-            file_path = os.path.join(raw_dir, filename)
-
-            with open(file_path, 'wb+') as destination:
-                for chunk in img.chunks():
-                    destination.write(chunk)
-
-            file_hash = calculate_file_hash(file_path)
-            file_size = os.path.getsize(file_path)
+            raw_prefix = _raw_key_prefix_for(patient, 'intraoral')
+            key = f"{raw_prefix}/{filename}"
+            key, file_size, file_hash = _upload_uploaded_file_to_storage(key=key, uploaded_file=img)
 
             entry = FileRegistry.objects.create(
                 file_type='intraoral_raw',  # Use legacy file_type for FileRegistry
-                file_path=file_path,
+                file_path=key,
                 file_size=file_size,
                 file_hash=file_hash,
                 patient=patient,
@@ -840,7 +792,7 @@ def save_intraoral_photos_to_dataset(patient_or_legacy, images):
                 }
             )
             saved_entries.append(entry)
-            saved_files.append(file_path)
+            saved_files.append(key)
         except Exception as e:
             logger.error(f"Error saving intraoral image {idx}: {e}", exc_info=True)
             errors.append(f"Failed to save image {idx + 1}: {str(e)}")
@@ -849,15 +801,11 @@ def save_intraoral_photos_to_dataset(patient_or_legacy, images):
     job = None
     if saved_files:
         try:
-            # Create a summary file listing all uploaded images
-            summary_path = os.path.join(raw_dir, f"intraoral_patient_{patient.patient_id}_summary.txt")
-            with open(summary_path, 'w') as f:
-                f.write('\n'.join(saved_files))
-            
+            # Store input manifest as JSON in Job for runner consumption
             job = Job.objects.create(
                 modality_slug='intraoral-photo',
                 patient=patient,
-                input_file_path=summary_path,
+                input_file_path=json.dumps({'files': saved_files}),
                 status='completed',
                 output_files={
                     'input_type': 'multiple_images',

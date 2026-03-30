@@ -171,7 +171,8 @@ def patient_cbct_data(request, patient_id):
                 files_data = processed_entry.metadata.get('files', {})
                 volume_data = files_data.get('volume_nifti', {})
                 volume_path = volume_data.get('path')
-                if volume_path and os.path.exists(volume_path):
+                from common.file_access import exists as file_exists
+                if volume_path and file_exists(volume_path):
                     file_path = volume_path
     except:
         pass
@@ -181,26 +182,29 @@ def patient_cbct_data(request, patient_id):
         try:
             # Check FileRegistry for raw CBCT
             raw_cbct = scan_pair.get_cbct_raw_file()
-            if raw_cbct and os.path.exists(raw_cbct.file_path):
+            from common.file_access import exists as file_exists
+            if raw_cbct and file_exists(raw_cbct.file_path):
                 # Only use raw file if it's already in .nii.gz format
                 if raw_cbct.file_path.endswith('.nii.gz'):
                     file_path = raw_cbct.file_path
         except:
             pass
     
-    if not file_path or not os.path.exists(file_path):
+    from common.file_access import exists as file_exists
+    if not file_path or not file_exists(file_path):
         return JsonResponse({
             'error': 'No CBCT data available',
             'status': 'not_found'
         }, status=404)
     
     try:
-        # Just read and send the file as-is, whether it's compressed or not
-        with open(file_path, 'rb') as f:
-            data = f.read()
-            response = HttpResponse(data, content_type='application/octet-stream')
-            response['Content-Disposition'] = f'attachment; filename="cbct_{patient_id}.nii.gz"'
-            return response
+        from common.file_access import streaming_response
+        return streaming_response(
+            path_or_key=file_path,
+            content_type='application/octet-stream',
+            filename=f"cbct_{patient_id}.nii.gz",
+            as_attachment=True,
+        )
                 
     except Exception as e:
         logger.error(f"Error serving CBCT data: {e}", exc_info=True)
@@ -240,7 +244,8 @@ def patient_volume_data(request, patient_id, modality_slug):
             files_data = processed.metadata.get('files', {})
             nifti = files_data.get('volume_nifti', {})
             vol_path = nifti.get('path')
-            if vol_path and os.path.exists(vol_path):
+            from common.file_access import exists as file_exists
+            if vol_path and file_exists(vol_path):
                 file_path = vol_path
     except Exception:
         pass
@@ -248,18 +253,21 @@ def patient_volume_data(request, patient_id, modality_slug):
     if not file_path:
         try:
             raw = _FR.objects.filter(patient=scan_pair, modality__slug=modality_slug).order_by('-created_at').first()
-            if raw and raw.file_path and (raw.file_path.endswith('.nii') or raw.file_path.endswith('.nii.gz')) and os.path.exists(raw.file_path):
+            from common.file_access import exists as file_exists
+            if raw and raw.file_path and (raw.file_path.endswith('.nii') or raw.file_path.endswith('.nii.gz')) and file_exists(raw.file_path):
                 file_path = raw.file_path
         except Exception:
             pass
     if not file_path:
         return JsonResponse({'error': f'No volume data for {modality_slug}'}, status=404)
     try:
-        with open(file_path, 'rb') as f:
-            data = f.read()
-            response = HttpResponse(data, content_type='application/octet-stream')
-            response['Content-Disposition'] = f'attachment; filename="{modality_slug}_{patient_id}.nii.gz"'
-            return response
+        from common.file_access import streaming_response
+        return streaming_response(
+            path_or_key=file_path,
+            content_type='application/octet-stream',
+            filename=f"{modality_slug}_{patient_id}.nii.gz",
+            as_attachment=True,
+        )
     except Exception as e:
         return JsonResponse({'error': f'Failed to load volume: {e}'}, status=500)
 
@@ -311,7 +319,8 @@ def patient_panoramic_data(request, patient_id):
                 file_type='panoramic_processed'
             ).order_by('-created_at').first()
         
-        if panoramic_file and os.path.exists(panoramic_file.file_path):
+        from common.file_access import exists as file_exists
+        if panoramic_file and file_exists(panoramic_file.file_path):
             logger.debug(f"Serving uploaded panoramic file: {panoramic_file.file_path}")
             # Determine content type based on file extension
             file_ext = os.path.splitext(panoramic_file.file_path)[1].lower()
@@ -323,12 +332,13 @@ def patient_panoramic_data(request, patient_id):
             elif file_ext == '.webp':
                 content_type = 'image/webp'
             
-            # Serve the uploaded panoramic image
-            with open(panoramic_file.file_path, 'rb') as f:
-                data = f.read()
-                response = HttpResponse(data, content_type=content_type)
-                response['Content-Disposition'] = f'inline; filename="panoramic_{patient_id}{file_ext}"'
-                return response
+            from common.file_access import streaming_response
+            return streaming_response(
+                path_or_key=panoramic_file.file_path,
+                content_type=content_type,
+                filename=f"panoramic_{patient_id}{file_ext}",
+                as_attachment=False,
+            )
     except Exception as e:
         logger.warning(f"Error checking for uploaded panoramic file: {e}")
     
@@ -389,17 +399,19 @@ def patient_panoramic_data(request, patient_id):
             return JsonResponse({'error': 'Panoramic image not found in processed files'}, status=404)
         
         logger.debug(f"Checking if file exists: {panoramic_path}")
-        if not os.path.exists(panoramic_path):
+        from common.file_access import exists as file_exists
+        if not file_exists(panoramic_path):
             logger.debug(f"File does not exist on disk: {panoramic_path}")
             return JsonResponse({'error': 'Panoramic image file not found on disk'}, status=404)
         logger.debug(f"File exists on disk: {panoramic_path}")
         
-        # Serve the panoramic image
-        with open(panoramic_path, 'rb') as f:
-            data = f.read()
-            response = HttpResponse(data, content_type='image/png')
-            response['Content-Disposition'] = f'inline; filename="panoramic_{patient_id}.png"'
-            return response
+        from common.file_access import streaming_response
+        return streaming_response(
+            path_or_key=panoramic_path,
+            content_type='image/png',
+            filename=f"panoramic_{patient_id}.png",
+            as_attachment=False,
+        )
                 
     except Exception as e:
         logger.error(f"Error serving panoramic data: {e}", exc_info=True)
@@ -438,7 +450,8 @@ def patient_intraoral_data(request, patient_id):
         
         images_data = []
         for file_obj in intraoral_files:
-            if os.path.exists(file_obj.file_path):
+            from common.file_access import exists as file_exists
+            if file_exists(file_obj.file_path):
                 images_data.append({
                     'id': file_obj.id,
                     'index': file_obj.metadata.get('image_index', 0),
@@ -496,19 +509,21 @@ def patient_teleradiography_data(request, patient_id):
         if not teleradiography_file:
             return JsonResponse({'error': 'Teleradiography image not found'}, status=404)
         
-        if not os.path.exists(teleradiography_file.file_path):
+        from common.file_access import exists as file_exists
+        if not file_exists(teleradiography_file.file_path):
             return JsonResponse({'error': 'Teleradiography image file not found on disk'}, status=404)
         
         # Determine content type
         file_ext = os.path.splitext(teleradiography_file.file_path)[1].lower()
         content_type = 'image/jpeg' if file_ext in ['.jpg', '.jpeg'] else 'image/png'
         
-        # Serve the teleradiography image
-        with open(teleradiography_file.file_path, 'rb') as f:
-            data = f.read()
-            response = HttpResponse(data, content_type=content_type)
-            response['Content-Disposition'] = f'inline; filename="teleradiography_{patient_id}{file_ext}"'
-            return response
+        from common.file_access import streaming_response
+        return streaming_response(
+            path_or_key=teleradiography_file.file_path,
+            content_type=content_type,
+            filename=f"teleradiography_{patient_id}{file_ext}",
+            as_attachment=False,
+        )
                 
     except Exception as e:
         logger.error(f"Error serving teleradiography data: {e}", exc_info=True)

@@ -1,55 +1,17 @@
 """File serving and registry API endpoints."""
-from django.http import JsonResponse, FileResponse, Http404
+from django.http import JsonResponse, Http404
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from django.contrib.auth.decorators import login_required
 from django.db import models
-import os
 import logging
 import traceback
 import mimetypes
-from pathlib import Path
 from common.models import FileRegistry
 from maxillo.models import ProjectAccess
-from django.conf import settings
+from common.file_access import streaming_response
 
 logger = logging.getLogger(__name__)
-
-
-def validate_file_path(file_path):
-    """
-    SECURITY: Validate file path to prevent directory traversal attacks.
-    
-    Args:
-        file_path: Path to validate
-        
-    Returns:
-        bool: True if path is safe, False otherwise
-    """
-    try:
-        # Convert to Path object for easier manipulation
-        path = Path(file_path).resolve()
-        
-        # Get the dataset path from settings
-        dataset_path = Path(settings.DATASET_PATH).resolve()
-        
-        # Check if the file path is within the allowed dataset directory
-        # This prevents directory traversal attacks
-        if not str(path).startswith(str(dataset_path)):
-            logger.warning(f"SECURITY: File path outside allowed directory: {file_path}")
-            return False
-            
-        # Additional check for suspicious patterns
-        suspicious_patterns = ['..', '~', '/etc/', '/proc/', '/sys/', '/dev/']
-        if any(pattern in str(path) for pattern in suspicious_patterns):
-            logger.warning(f"SECURITY: Suspicious file path pattern detected: {file_path}")
-            return False
-            
-        return True
-        
-    except Exception as e:
-        logger.error(f"SECURITY: Error validating file path {file_path}: {e}")
-        return False
 
 
 @csrf_exempt  
@@ -63,14 +25,8 @@ def serve_file(request, file_id):
     try:
         file_obj = FileRegistry.objects.get(id=file_id)
         
-        # Check if file exists
-        if not os.path.exists(file_obj.file_path):
-            raise Http404("File not found on disk")
-        
-        # SECURITY: Validate file path to prevent directory traversal attacks
-        if not validate_file_path(file_obj.file_path):
-            logger.warning(f"SECURITY: Invalid file path access attempt by user {request.user.id} for file {file_id}")
-            return JsonResponse({'error': 'Invalid file path'}, status=403)
+        # In the object-storage architecture, FileRegistry.file_path stores an object key.
+        # We rely on DB-level ownership/authz checks and key normalization in the storage layer.
         
         # Authentication: Check if user has access to the patient associated with this file
         if file_obj.patient:
@@ -112,7 +68,7 @@ def serve_file(request, file_id):
                 return JsonResponse({'error': 'Permission denied'}, status=403)
         
         # Determine content type
-        content_type, _ = mimetypes.guess_type(file_obj.file_path)
+        content_type, _ = mimetypes.guess_type(file_obj.file_path or '')
         if not content_type:
             if file_obj.file_type.startswith('cbct'):
                 content_type = 'application/octet-stream'
@@ -124,21 +80,18 @@ def serve_file(request, file_id):
                 content_type = 'application/octet-stream'
         
         # Generate filename
-        filename = os.path.basename(file_obj.file_path)
-        
-        # Return file response - let Django handle file opening/closing
-        try:
-            file_handle = open(file_obj.file_path, 'rb')
-            response = FileResponse(
-                file_handle,
-                content_type=content_type,
-                filename=filename
-            )
-            response['Content-Disposition'] = f'inline; filename="{filename}"'
-            return response
-        except IOError as e:
-            logger.error(f"IOError serving file {file_id}: {e}")
-            raise Http404("File cannot be read")
+        filename = (
+            (file_obj.metadata or {}).get('original_filename')
+            or (file_obj.metadata or {}).get('filename')
+            or (file_obj.file_path.split('/')[-1] if file_obj.file_path else f"file_{file_obj.id}")
+        )
+
+        return streaming_response(
+            path_or_key=file_obj.file_path,
+            content_type=content_type,
+            filename=filename,
+            as_attachment=False,
+        )
         
     except FileRegistry.DoesNotExist:
         logger.error(f"File with ID {file_id} not found in registry.")

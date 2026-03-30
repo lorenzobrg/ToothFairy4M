@@ -49,7 +49,8 @@ def get_nifti_metadata(request, patient_id):
                     files_data = processed_entry.metadata.get('files', {})
                     volume_data = files_data.get('volume_nifti', {})
                     volume_path = volume_data.get('path')
-                    if volume_path and os.path.exists(volume_path):
+                    from common.file_access import exists as file_exists
+                    if volume_path and file_exists(volume_path):
                         cbct_path = volume_path
         except:
             pass
@@ -59,13 +60,14 @@ def get_nifti_metadata(request, patient_id):
             try:
                 # Try to get from FileRegistry first
                 cbct_entry = scan_pair.files.filter(file_type='cbct_raw').first()
-                if cbct_entry and os.path.exists(cbct_entry.file_path):
+                from common.file_access import exists as file_exists
+                if cbct_entry and file_exists(cbct_entry.file_path):
                     # Only use raw file if it's already in .nii.gz format
                     if cbct_entry.file_path.endswith('.nii.gz'):
                         cbct_path = cbct_entry.file_path
                     else:
-                        # Raw file is a directory or non-NIFTI file, check if processing is needed
-                        if os.path.isdir(cbct_entry.file_path):
+                        # Raw file is a DICOM folder or non-NIFTI file, check if processing is needed
+                        if (cbct_entry.metadata or {}).get('upload_type') == 'folder' or (cbct_entry.metadata or {}).get('file_format') == 'dicom_folder':
                             return JsonResponse({
                                 'error': 'CBCT needs to be processed first',
                                 'status': 'needs_processing',
@@ -78,7 +80,8 @@ def get_nifti_metadata(request, patient_id):
             except:
                 pass
             
-        if not cbct_path or not os.path.exists(cbct_path):
+        from common.file_access import exists as file_exists
+        if not cbct_path or not file_exists(cbct_path):
             return JsonResponse({'error': 'CBCT file not found'}, status=404)
         
         # Load NIFTI file and extract metadata
@@ -86,7 +89,14 @@ def get_nifti_metadata(request, patient_id):
         import numpy as np
         
         try:
-            nifti_img = nib.load(cbct_path)
+            # nibabel requires a local file path
+            if cbct_path.startswith('/'):
+                nifti_img = nib.load(cbct_path)
+            else:
+                from common.object_storage import download_to_tempfile
+                suffix = '.nii.gz' if cbct_path.endswith('.nii.gz') else '.nii'
+                with download_to_tempfile(cbct_path, suffix=suffix) as tmp_path:
+                    nifti_img = nib.load(tmp_path)
             
             # Get header information
             header = nifti_img.header
@@ -217,7 +227,8 @@ def update_nifti_metadata(request, patient_id):
                     files_data = processed_entry.metadata.get('files', {})
                     volume_data = files_data.get('volume_nifti', {})
                     volume_path = volume_data.get('path')
-                    if volume_path and os.path.exists(volume_path):
+                    from common.file_access import exists as file_exists
+                    if volume_path and file_exists(volume_path):
                         cbct_path = volume_path
         except:
             pass
@@ -225,11 +236,12 @@ def update_nifti_metadata(request, patient_id):
         if not cbct_path:
             try:
                 cbct_entry = scan_pair.files.filter(file_type='cbct_raw').first()
-                if cbct_entry and os.path.exists(cbct_entry.file_path):
+                from common.file_access import exists as file_exists
+                if cbct_entry and file_exists(cbct_entry.file_path):
                     if cbct_entry.file_path.endswith('.nii.gz'):
                         cbct_path = cbct_entry.file_path
                     else:
-                        if os.path.isdir(cbct_entry.file_path):
+                        if (cbct_entry.metadata or {}).get('upload_type') == 'folder' or (cbct_entry.metadata or {}).get('file_format') == 'dicom_folder':
                             return JsonResponse({
                                 'error': 'CBCT needs to be processed first',
                                 'status': 'needs_processing',
@@ -242,7 +254,8 @@ def update_nifti_metadata(request, patient_id):
             except:
                 pass
             
-        if not cbct_path or not os.path.exists(cbct_path):
+        from common.file_access import exists as file_exists
+        if not cbct_path or not file_exists(cbct_path):
             return JsonResponse({'error': 'CBCT file not found'}, status=404)
         
         # Parse request data
@@ -258,56 +271,65 @@ def update_nifti_metadata(request, patient_id):
         import numpy as np
         
         try:
-            backup_path = cbct_path + '.backup'
-            shutil.copy2(cbct_path, backup_path)
-            
-            nifti_img = nib.load(cbct_path)
-            
-            current_affine = nifti_img.affine.copy()
-            
-            if new_affine:
-                try:
+            from common.object_storage import download_to_tempfile, get_object_storage
+
+            # Download to temp if object key; nibabel requires a local file
+            backup_path = None
+            if cbct_path.startswith('/'):
+                local_path = cbct_path
+                backup_path = local_path + '.backup'
+                shutil.copy2(local_path, backup_path)
+
+                nifti_img = nib.load(local_path)
+                current_affine = nifti_img.affine.copy()
+
+                if new_affine:
                     new_affine_array = np.array(new_affine, dtype=np.float64)
                     if new_affine_array.shape != (4, 4):
                         raise ValueError("Affine matrix must be 4x4")
                     current_affine = new_affine_array
-                except Exception as e:
-                    return JsonResponse({'error': f'Invalid affine matrix: {str(e)}'}, status=400)
-            
-            elif new_origin:
-                try:
+                elif new_origin:
                     if len(new_origin) != 3:
                         raise ValueError("Origin must have 3 coordinates")
                     current_affine[0:3, 3] = new_origin
-                except Exception as e:
-                    return JsonResponse({'error': f'Invalid origin: {str(e)}'}, status=400)
-            
-            new_nifti = nib.Nifti1Image(nifti_img.get_fdata(), current_affine, nifti_img.header)
-            
-            nib.save(new_nifti, cbct_path)
-            os.remove(backup_path)
 
-            from common.models import Job
-            Job.objects.create(
-                scanpair=scan_pair,
-                job_type='metadata_update',
-                status='completed',
-                metadata={
-                    'updated_by': request.user.username,
-                    'changes': {
-                        'origin': new_origin,
-                        'affine': new_affine is not None
-                    }
-                }
-            )
+                new_nifti = nib.Nifti1Image(nifti_img.get_fdata(), current_affine, nifti_img.header)
+                nib.save(new_nifti, local_path)
+                os.remove(backup_path)
+            else:
+                suffix = '.nii.gz' if cbct_path.endswith('.nii.gz') else '.nii'
+                with download_to_tempfile(cbct_path, suffix=suffix) as tmp_path:
+                    local_path = tmp_path
+                    backup_path = local_path + '.backup'
+                    shutil.copy2(local_path, backup_path)
+
+                    nifti_img = nib.load(local_path)
+                    current_affine = nifti_img.affine.copy()
+
+                    if new_affine:
+                        new_affine_array = np.array(new_affine, dtype=np.float64)
+                        if new_affine_array.shape != (4, 4):
+                            raise ValueError("Affine matrix must be 4x4")
+                        current_affine = new_affine_array
+                    elif new_origin:
+                        if len(new_origin) != 3:
+                            raise ValueError("Origin must have 3 coordinates")
+                        current_affine[0:3, 3] = new_origin
+
+                    new_nifti = nib.Nifti1Image(nifti_img.get_fdata(), current_affine, nifti_img.header)
+                    nib.save(new_nifti, local_path)
+                    os.remove(backup_path)
+
+                    storage = get_object_storage()
+                    storage.upload_file(local_path, key=cbct_path, content_type='application/octet-stream')
             
             # Return updated metadata
             return get_nifti_metadata(request, patient_id)
             
         except Exception as e:
-            # Restore backup if exists
-            if os.path.exists(backup_path):
-                shutil.move(backup_path, cbct_path)
+            # Restore backup if exists (local temp or local file)
+            if backup_path and os.path.exists(backup_path):
+                shutil.move(backup_path, local_path if 'local_path' in locals() else cbct_path)
             logger.error(f"Error updating NIFTI metadata: {e}")
             return JsonResponse({'error': f'Error updating NIFTI file: {str(e)}'}, status=500)
             

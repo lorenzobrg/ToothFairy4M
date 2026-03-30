@@ -375,20 +375,22 @@ def export_download(request, export_id):
         return redirect('maxillo:export_list')
     
     # Check file exists
-    if not export.file_path or not os.path.exists(export.file_path):
+    from common.file_access import exists as file_exists
+    if not export.file_path or not file_exists(export.file_path):
         messages.error(request, 'Export file not found.')
         export.mark_failed('Export file not found on disk')
         return redirect('maxillo:export_list')
     
     # Serve file
     try:
-        response = FileResponse(
-            open(export.file_path, 'rb'),
-            content_type='application/zip',
-        )
+        from common.file_access import streaming_response
         filename = os.path.basename(export.file_path)
-        response['Content-Disposition'] = f'attachment; filename="{filename}"'
-        return response
+        return streaming_response(
+            path_or_key=export.file_path,
+            content_type='application/zip',
+            filename=filename,
+            as_attachment=True,
+        )
     except Exception as e:
         logger.error(f"Error serving export file: {e}", exc_info=True)
         messages.error(request, 'Error serving export file.')
@@ -408,9 +410,14 @@ def export_delete(request, export_id):
     
     try:
         # Optionally delete file
-        if export.file_path and os.path.exists(export.file_path):
+        if export.file_path:
             try:
-                os.remove(export.file_path)
+                if export.file_path.startswith('/'):
+                    if os.path.exists(export.file_path):
+                        os.remove(export.file_path)
+                else:
+                    from common.object_storage import get_object_storage
+                    get_object_storage().delete(export.file_path)
             except Exception as e:
                 logger.warning(f"Could not delete export file {export.file_path}: {e}")
         
