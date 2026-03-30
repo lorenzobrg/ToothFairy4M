@@ -11,13 +11,26 @@ from .helpers import redirect_with_namespace
 @login_required
 def upload_patient(request):
     user_profile = request.user.profile
+
+    # Ensure a "current project" exists in session for maxillo/brain routes.
+    # Without this, templates that depend on allowed_modalities may render no upload inputs.
+    current_project_id = request.session.get('current_project_id')
+    if not current_project_id:
+        ns = (getattr(request, 'resolver_match', None) and request.resolver_match.namespace) or ''
+        default_slug = ns if ns in {'maxillo', 'brain'} else 'maxillo'
+        default_project = Project.objects.filter(slug=default_slug, is_active=True).first()
+        if not default_project and default_slug == 'maxillo':
+            # Backwards-compatible fallback
+            default_project = Project.objects.filter(name='Maxillo', is_active=True).first()
+        if default_project:
+            request.session['current_project_id'] = default_project.id
+            current_project_id = default_project.id
     
     if not user_profile.can_upload_scans():
         messages.error(request, 'You do not have permission to upload scans.')
         return redirect_with_namespace(request, 'patient_list')
     
     # Enforce per-project upload permission
-    current_project_id = request.session.get('current_project_id')
     if not user_profile.is_admin() and current_project_id:
         has_upload_access = ProjectAccess.objects.filter(
             user=request.user, 
@@ -50,9 +63,12 @@ def upload_patient(request):
             if user_profile.is_student_developer():
                 patient.visibility = 'debug'
                 
-            # Assign Maxillo project
+            # Assign current project (fallback to Maxillo for backwards compatibility)
             if not patient.project:
-                patient.project = Project.objects.filter(name='Maxillo').first()
+                if current_project_id:
+                    patient.project = Project.objects.filter(id=current_project_id, is_active=True).first()
+                if not patient.project:
+                    patient.project = Project.objects.filter(name='Maxillo', is_active=True).first()
                 
             # Assign folder if provided
             folder = patient_upload_form.cleaned_data.get('folder')
@@ -173,15 +189,32 @@ def upload_patient(request):
     
     folders = Folder.objects.filter(parent__isnull=True).order_by('name')
     
-    # Get allowed modalities for template rendering
+    # Get allowed modalities for template rendering.
+    # If the current project has none configured, fall back to a safe default set
+    # that matches the fields supported by PatientUploadForm/templates.
     allowed_modalities = []
-    cp_id = request.session.get('current_project_id')
-    if cp_id:
+    if current_project_id:
         try:
-            proj = Project.objects.prefetch_related('modalities').get(id=cp_id)
+            proj = Project.objects.prefetch_related('modalities').get(id=current_project_id, is_active=True)
             allowed_modalities = list(proj.modalities.filter(is_active=True))
         except Project.DoesNotExist:
-            pass
+            allowed_modalities = []
+
+    if not allowed_modalities:
+        # Template expects objects with a .slug attribute; dict key access works.
+        allowed_modalities = [
+            {'slug': 'cbct'},
+            {'slug': 'ios'},
+            {'slug': 'teleradiography'},
+            {'slug': 'panoramic'},
+            {'slug': 'intraoral-photo'},
+        ]
+        if user_profile.is_admin() and current_project_id:
+            messages.warning(
+                request,
+                'No modalities are enabled for this project. Showing default upload fields. '
+                'Configure Project → Modalities in the admin panel to control what appears.'
+            )
     
     context = {
         'patient_form': patient_form,
