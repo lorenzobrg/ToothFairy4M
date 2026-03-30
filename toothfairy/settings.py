@@ -277,6 +277,9 @@ if not isinstance(ALGORITHM_IMAGE_MAP, dict):
 USE_SAMPLE_ALGORITHMS = config('USE_SAMPLE_ALGORITHMS', default=False, cast=bool)
 if USE_SAMPLE_ALGORITHMS:
     ALGORITHM_IMAGE_MAP.setdefault('cbct', 'toothfairy4m-cbct-sample:latest')
+    ALGORITHM_IMAGE_MAP.setdefault('ios', 'toothfairy4m-ios-sample:latest')
+    ALGORITHM_IMAGE_MAP.setdefault('audio', 'toothfairy4m-audio-sample:latest')
+    ALGORITHM_IMAGE_MAP.setdefault('bite_classification', 'toothfairy4m-bite-classification-sample:latest')
 
 # Logging Configuration
 LOG_LEVEL = config('LOG_LEVEL', default='DEBUG' if DEBUG else 'INFO')
