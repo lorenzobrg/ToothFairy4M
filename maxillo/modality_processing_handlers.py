@@ -1,15 +1,23 @@
-"""
-Modality Processing Handlers
+"""Modality processing handlers.
 
-This module provides handlers for modality-specific processing logic when jobs complete or fail.
-Instead of hardcoding modality checks in file_utils.py, each modality can have a registered handler.
+These hooks run when a `common.models.Job` completes or fails.
+
+Important: In the object-storage architecture, `FileRegistry.file_path` stores an object key,
+so handlers must not assume local filesystem paths.
 """
-import logging
+
 import json
+import logging
 import os
+from typing import Any, Dict, Optional, Tuple
+
 from django.utils import timezone
+
+from common.file_access import exists as file_exists, open_binary
+from common.object_storage import get_object_storage
 from common.models import FileRegistry, Job
-from .models import Patient, Classification
+
+from .models import Classification, Patient
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +55,36 @@ class ModalityProcessingHandler:
 
 class CBCTHandler(ModalityProcessingHandler):
     """Handler for CBCT processing."""
+
+    def _resolve_path_or_key(self, out_spec: Any) -> Optional[str]:
+        if not out_spec:
+            return None
+        if isinstance(out_spec, str):
+            return out_spec
+        if isinstance(out_spec, dict):
+            v = out_spec.get('path') or out_spec.get('key')
+            return str(v) if v else None
+        return None
+
+    def _stat_path_or_key(self, path_or_key: str) -> Tuple[Optional[int], Optional[str]]:
+        if not path_or_key:
+            return None, None
+        if path_or_key.startswith('/'):
+            try:
+                from .file_utils import calculate_file_hash
+                return os.path.getsize(path_or_key), calculate_file_hash(path_or_key)
+            except Exception:
+                return None, None
+
+        try:
+            info = get_object_storage().head(path_or_key)
+            # ETag is the best available stable identifier for MinIO objects.
+            return info.content_length, info.etag
+        except Exception:
+            return None, None
     
     def handle_job_completion(self, job, output_files, logs=None):
-        from .file_utils import get_file_type_for_modality, calculate_file_hash
+        from .file_utils import get_file_type_for_modality
         
         if not job.patient:
             return False
@@ -58,31 +93,47 @@ class CBCTHandler(ModalityProcessingHandler):
         cbct_processed_type = get_file_type_for_modality('cbct', is_processed=True)
         FileRegistry.objects.filter(patient=job.patient, file_type=cbct_processed_type).delete()
         
-        # Register multi-file output
-        processed_files = {}
+        # Register multi-file output (paths may be object-storage keys)
+        processed_files: Dict[str, Dict[str, Any]] = {}
         total_size = 0
-        
-        for file_type, file_path in output_files.items():
-            if os.path.exists(file_path):
-                file_hash = calculate_file_hash(file_path)
-                file_size = os.path.getsize(file_path)
+
+        if not isinstance(output_files, dict):
+            output_files = {}
+
+        for file_type, out_spec in output_files.items():
+            path_or_key = self._resolve_path_or_key(out_spec)
+            if not path_or_key:
+                continue
+            if not file_exists(path_or_key):
+                continue
+
+            file_size, file_hash = self._stat_path_or_key(path_or_key)
+            if isinstance(file_size, int):
                 total_size += file_size
-                processed_files[file_type] = {
-                    'path': file_path,
-                    'size': file_size,
-                    'hash': file_hash,
-                    'type': file_type
-                }
+
+            processed_files[str(file_type)] = {
+                'path': path_or_key,
+                'size': file_size,
+                'hash': file_hash,
+                'type': str(file_type),
+            }
         
         # Create FileRegistry entry
         from common.models import Modality
         modality = Modality.objects.filter(slug='cbct').first()
         
+        # Prefer storing volume_nifti key as primary file_path for convenience.
+        primary_path = ''
+        try:
+            primary_path = (processed_files.get('volume_nifti') or {}).get('path') or ''
+        except Exception:
+            primary_path = ''
+
         FileRegistry.objects.create(
             patient=job.patient,
             modality=modality,
             file_type=cbct_processed_type,
-            file_path='',  # Multi-file, no single path
+            file_path=primary_path,
             file_size=total_size,
             file_hash='multi-file',
             processing_job=job,
@@ -110,24 +161,68 @@ class IOSHandler(ModalityProcessingHandler):
         
         if not job.patient:
             return False
+
+        # Keep a single "latest" processed upper/lower per patient.
+        try:
+            FileRegistry.objects.filter(
+                patient=job.patient,
+                file_type__in=['ios_processed_upper', 'ios_processed_lower'],
+            ).delete()
+        except Exception:
+            pass
         
-        # Register output files for IOS
+        # Register output files for IOS (paths may be object-storage keys)
         from common.models import Modality
         modality = Modality.objects.filter(slug='ios').first()
-        
-        for file_type, file_path in output_files.items():
-            if os.path.exists(file_path):
-                from .file_utils import calculate_file_hash
-                FileRegistry.objects.create(
-                    patient=job.patient,
-                    modality=modality,
-                    file_type=get_file_type_for_modality('ios', is_processed=True, subtype=file_type.replace('_processed', '')),
-                    file_path=file_path,
-                    file_size=os.path.getsize(file_path),
-                    file_hash=calculate_file_hash(file_path),
-                    processing_job=job,
-                    metadata={'processed_at': timezone.now().isoformat()}
-                )
+
+        if not isinstance(output_files, dict):
+            output_files = {}
+
+        for logical_name, out_spec in output_files.items():
+            path_or_key = None
+            if isinstance(out_spec, str):
+                path_or_key = out_spec
+            elif isinstance(out_spec, dict):
+                path_or_key = out_spec.get('path')
+            if not path_or_key or not file_exists(path_or_key):
+                continue
+
+            name_l = str(logical_name).lower()
+            subtype = None
+            if 'upper' in name_l:
+                subtype = 'upper'
+            elif 'lower' in name_l:
+                subtype = 'lower'
+
+            registry_type = get_file_type_for_modality('ios', is_processed=True, subtype=subtype) if subtype else 'generic_processed'
+
+            file_size, file_hash = None, None
+            if path_or_key.startswith('/'):
+                try:
+                    from .file_utils import calculate_file_hash
+
+                    file_size = os.path.getsize(path_or_key)
+                    file_hash = calculate_file_hash(path_or_key)
+                except Exception:
+                    file_size, file_hash = None, None
+            else:
+                try:
+                    info = get_object_storage().head(path_or_key)
+                    file_size = info.content_length
+                    file_hash = info.etag
+                except Exception:
+                    file_size, file_hash = None, None
+
+            FileRegistry.objects.create(
+                patient=job.patient,
+                modality=modality,
+                file_type=registry_type,
+                file_path=path_or_key,
+                file_size=file_size or 0,
+                file_hash=(file_hash or '')[:64] if file_hash else 'object',
+                processing_job=job,
+                metadata={'processed_at': timezone.now().isoformat()}
+            )
         
         # Update patient status
         job.patient.ios_processing_status = 'processed'
@@ -162,17 +257,32 @@ class AudioHandler(ModalityProcessingHandler):
         if logs and isinstance(logs, str) and logs.strip():
             job.voice_caption.text_caption = logs.strip()
         else:
-            # Try to extract from output files
-            for file_path in output_files.values():
-                if file_path.endswith('.txt'):
+            # Try to extract from output files (local path or object key)
+            if isinstance(output_files, dict):
+                for out_spec in output_files.values():
+                    path_or_key = None
+                    if isinstance(out_spec, str):
+                        path_or_key = out_spec
+                    elif isinstance(out_spec, dict):
+                        path_or_key = out_spec.get('path')
+                    if not path_or_key:
+                        continue
+                    if not str(path_or_key).lower().endswith('.txt'):
+                        continue
                     try:
-                        with open(file_path, 'r', encoding='utf-8') as f:
-                            text_content = f.read().strip()
-                            if text_content:
-                                job.voice_caption.text_caption = text_content
-                                break
+                        fh, _info = open_binary(path_or_key)
+                        try:
+                            text_content = fh.read().decode('utf-8', errors='replace').strip()
+                        finally:
+                            try:
+                                fh.close()
+                            except Exception:
+                                pass
+                        if text_content:
+                            job.voice_caption.text_caption = text_content
+                            break
                     except Exception as e:
-                        logger.error(f"Error reading text file {file_path}: {e}")
+                        logger.error(f"Error reading text output {path_or_key}: {e}")
         
         job.voice_caption.save_original_transcription()
         job.voice_caption.save()
@@ -202,12 +312,26 @@ class BiteClassificationHandler(ModalityProcessingHandler):
                 pass
         
         if not classification_data:
-            for file_path in output_files.values():
-                if file_path.endswith('.json'):
+            if isinstance(output_files, dict):
+                for out_spec in output_files.values():
+                    path_or_key = None
+                    if isinstance(out_spec, str):
+                        path_or_key = out_spec
+                    elif isinstance(out_spec, dict):
+                        path_or_key = out_spec.get('path')
+                    if not path_or_key or not str(path_or_key).lower().endswith('.json'):
+                        continue
                     try:
-                        with open(file_path, 'r') as f:
-                            classification_data = json.load(f)
-                            break
+                        fh, _info = open_binary(path_or_key)
+                        try:
+                            payload = fh.read().decode('utf-8', errors='replace')
+                        finally:
+                            try:
+                                fh.close()
+                            except Exception:
+                                pass
+                        classification_data = json.loads(payload)
+                        break
                     except Exception:
                         pass
         
@@ -283,8 +407,4 @@ register_handler('ios', IOSHandler())
 register_handler('audio', AudioHandler())
 register_handler('voice', AudioHandler())  # Voice uses same handler as audio
 register_handler('bite_classification', BiteClassificationHandler())
-
-
-# Optional import fix for type hint
-from typing import Optional
 

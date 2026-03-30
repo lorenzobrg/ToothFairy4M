@@ -38,10 +38,10 @@ def get_file_type_for_modality(modality_slug, is_processed=False, file_format=No
     if not modality_slug:
         return 'generic_processed' if is_processed else 'generic_raw'
     
-    # Special handling for IOS with subtypes
+    # Special handling for IOS with subtypes (upper/lower)
     if modality_slug == 'ios' and subtype:
-        base_type = f'ios_{subtype}'
-        file_type = f'{base_type}_processed' if is_processed else f'{base_type}_raw'
+        st = str(subtype).lower().strip()
+        file_type = f"ios_processed_{st}" if is_processed else f"ios_raw_{st}"
         valid_file_types = FileRegistry.get_file_type_choices_dict().keys()
         if file_type in valid_file_types:
             return file_type
@@ -60,7 +60,8 @@ def get_file_type_for_modality(modality_slug, is_processed=False, file_format=No
     # Fallback mappings for special cases
     fallback_mappings = {
         'cbct': 'cbct_raw' if not is_processed else 'cbct_processed',
-        'ios': 'cbct_raw' if not is_processed else 'cbct_processed',  # Keep existing behavior
+        # IOS without subtype is ambiguous; use a safe generic fallback.
+        'ios': 'generic_raw' if not is_processed else 'generic_processed',
         'audio': 'audio_raw' if not is_processed else 'audio_processed',
         'bite_classification': 'bite_classification',  # Special case - no raw/processed distinction
         'intraoral': 'intraoral_raw' if not is_processed else 'intraoral_processed',

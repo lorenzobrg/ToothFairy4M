@@ -54,7 +54,11 @@ def _localize_inputs(
     Returns (inputs, source_keys)
     """
     storage = get_object_storage()
-    inputs_dir = os.path.join(workdir, "input")
+    # IMPORTANT: The Docker daemon runs on the host. Since Celery runs inside a
+    # container, we cannot bind-mount a container-local path. Instead we stage
+    # everything under {workdir}/work and `docker cp` that directory into the
+    # algorithm container as /work.
+    inputs_dir = os.path.join(workdir, "work", "input")
     os.makedirs(inputs_dir, exist_ok=True)
 
     localized: Dict[str, str] = {}
@@ -80,11 +84,13 @@ def _localize_inputs(
                 download_one(child_name, child_key)
             return
 
-        filename = os.path.basename(key.rstrip("/")) or logical_name
+        base = os.path.basename(key.rstrip("/")) or logical_name
+        # Avoid accidental overwrite when multiple inputs share a basename.
+        filename = f"{logical_name}__{base}" if logical_name and logical_name != base else base
         dest = os.path.join(inputs_dir, filename)
         key_n = storage.normalize_key(key)
-        storage._client.download_file(storage.bucket, key_n, dest)
-        localized[logical_name] = dest
+        storage._client.fget_object(storage.bucket, key_n, dest)
+        localized[logical_name] = f"/work/input/{filename}"
         source_keys.append(key)
 
     if isinstance(input_spec, dict):
@@ -115,32 +121,54 @@ def _run_docker(
     workdir: str,
     env: Dict[str, str],
 ) -> str:
-    cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "-v",
-        f"{workdir}:/work",
-    ]
+    local_work_dir = os.path.join(workdir, "work")
+    os.makedirs(local_work_dir, exist_ok=True)
 
+    create_cmd = ["docker", "create"]
     for k, v in env.items():
-        cmd.extend(["-e", f"{k}={v}"])
+        create_cmd.extend(["-e", f"{k}={v}"])
+    create_cmd.append(image)
 
-    cmd.append(image)
+    logger.info("Runner docker create cmd: %s", " ".join(create_cmd))
+    create_proc = subprocess.run(create_cmd, capture_output=True, text=True)
+    if create_proc.returncode != 0:
+        combined = (create_proc.stdout or "") + "\n" + (create_proc.stderr or "")
+        raise RunnerError(f"Failed to create algorithm container: {combined[-2000:]}")
 
-    logger.info("Runner docker cmd: %s", " ".join(cmd))
+    container_id = (create_proc.stdout or "").strip()
+    if not container_id:
+        raise RunnerError("Failed to create algorithm container: no container id returned")
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    logs = ""
-    if proc.stdout:
-        logs += proc.stdout
-    if proc.stderr:
-        logs += "\n" + proc.stderr
+    try:
+        # Stage /work into the container.
+        cp_in_cmd = ["docker", "cp", local_work_dir, f"{container_id}:/"]
+        logger.info("Runner docker cp(in) cmd: %s", " ".join(cp_in_cmd))
+        cp_in_proc = subprocess.run(cp_in_cmd, capture_output=True, text=True)
+        if cp_in_proc.returncode != 0:
+            combined = (cp_in_proc.stdout or "") + "\n" + (cp_in_proc.stderr or "")
+            raise RunnerError(f"Failed to stage inputs into algorithm container: {combined[-2000:]}")
 
-    if proc.returncode != 0:
-        raise RunnerError(f"Algorithm container failed with code {proc.returncode}: {logs[-2000:]}")
+        start_cmd = ["docker", "start", "-a", container_id]
+        logger.info("Runner docker start cmd: %s", " ".join(start_cmd))
+        start_proc = subprocess.run(start_cmd, capture_output=True, text=True)
 
-    return logs
+        logs = ""
+        if start_proc.stdout:
+            logs += start_proc.stdout
+        if start_proc.stderr:
+            logs += "\n" + start_proc.stderr
+
+        # Always try to copy outputs back, even on failure, to aid debugging.
+        cp_out_cmd = ["docker", "cp", f"{container_id}:/work/output", local_work_dir]
+        logger.info("Runner docker cp(out) cmd: %s", " ".join(cp_out_cmd))
+        subprocess.run(cp_out_cmd, capture_output=True, text=True)
+
+        if start_proc.returncode != 0:
+            raise RunnerError(f"Algorithm container failed with code {start_proc.returncode}: {logs[-2000:]}")
+
+        return logs
+    finally:
+        subprocess.run(["docker", "rm", "-f", container_id], capture_output=True, text=True)
 
 
 def run_job(job) -> RunnerResult:
@@ -165,8 +193,8 @@ def run_job(job) -> RunnerResult:
                 input_spec = input_files
         localized_inputs, source_keys = _localize_inputs(workdir=workdir, input_spec=input_spec)
 
-        input_manifest_path = os.path.join(workdir, "input", "manifest.json")
-        output_dir = os.path.join(workdir, "output")
+        input_manifest_path = os.path.join(workdir, "work", "input", "manifest.json")
+        output_dir = os.path.join(workdir, "work", "output")
         os.makedirs(output_dir, exist_ok=True)
         output_manifest_path = os.path.join(output_dir, "manifest.json")
 
