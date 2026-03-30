@@ -18,6 +18,41 @@ ToothFairy4M is a comprehensive platform designed for dental and maxillofacial i
 
 Live instance: [https://toothfairy4m.ing.unimore.it](https://toothfairy4m.ing.unimore.it)
 
+## Environment variables
+
+Minimum required for the provided Docker Compose stack:
+
+- `SECRET_KEY` (Django)
+- `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_ROOT_PASSWORD` (MySQL)
+
+Notes:
+
+- Django accepts either `DB_NAME/DB_USER/DB_PASSWORD` or the `MYSQL_*` variables above.
+- Optional defaults exist for Redis, MinIO, and most other settings; see `.env.example`.
+
+## Docs
+
+- Distributed runners (remote compute nodes) and runner allowlisting: `docs/runners.md`
+- Writing algorithm containers: `docs/algorithms.md`
+- MinIO / object storage (including distributed MinIO deployments): `docs/minio.md`
+
+## Running preprocessing (Celery + algorithms)
+
+CBCT/IOS preprocessing runs asynchronously via Celery.
+
+- Start the worker (Docker Compose): `docker compose up -d celery`
+- Ensure an algorithm image is configured for the modality via `ALGORITHM_IMAGE_MAP`.
+
+### Sample CBCT preprocessor (dev)
+
+This repo includes a minimal CBCT algorithm container at `algorithms/cbct_sample/`.
+
+- Build it:
+	- `docker build -t toothfairy4m-cbct-sample:latest algorithms/cbct_sample`
+- Enable it (choose one):
+	- Set `USE_SAMPLE_ALGORITHMS=1` in `.env`, or
+	- Set `ALGORITHM_IMAGE_MAP={"cbct":"toothfairy4m-cbct-sample:latest"}`
+
 ## Contact
 
 For more information or to request an account, please contact:
