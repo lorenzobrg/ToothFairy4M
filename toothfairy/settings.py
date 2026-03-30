@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
 import os
+import json as _json
 from pathlib import Path
 from decouple import config
 
@@ -74,6 +75,7 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -107,15 +109,22 @@ WSGI_APPLICATION = "toothfairy.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
-# SECURITY: Database credentials must be provided via environment variables
+DB_NAME = config('DB_NAME', default=config('MYSQL_DATABASE', default=None))
+DB_USER = config('DB_USER', default=config('MYSQL_USER', default=None))
+DB_PASSWORD = config('DB_PASSWORD', default=config('MYSQL_PASSWORD', default=None))
+
+# Default to the compose service name for Docker-based deployments.
+DB_HOST = config('DB_HOST', default='db')
+DB_PORT = config('DB_PORT', default='3306')
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.mysql",
-        "NAME": config('DB_NAME', default=None),
-        "USER": config('DB_USER', default=None),
-        "PASSWORD": config('DB_PASSWORD', default=None),
-        "HOST": config('DB_HOST', default='localhost'),
-        "PORT": config('DB_PORT', default='3306'),
+        "NAME": DB_NAME,
+        "USER": DB_USER,
+        "PASSWORD": DB_PASSWORD,
+        "HOST": DB_HOST,
+        "PORT": DB_PORT,
         "OPTIONS": {
             "init_command": "SET sql_mode='STRICT_TRANS_TABLES'",
         },
@@ -123,12 +132,12 @@ DATABASES = {
 }
 
 # Validate required database credentials
-if not DATABASES['default']['NAME']:
-    raise ValueError("DB_NAME environment variable must be set")
-if not DATABASES['default']['USER']:
-    raise ValueError("DB_USER environment variable must be set")
-if not DATABASES['default']['PASSWORD']:
-    raise ValueError("DB_PASSWORD environment variable must be set")
+if not DB_NAME:
+    raise ValueError("DB_NAME or MYSQL_DATABASE environment variable must be set")
+if not DB_USER:
+    raise ValueError("DB_USER or MYSQL_USER environment variable must be set")
+if not DB_PASSWORD:
+    raise ValueError("DB_PASSWORD or MYSQL_PASSWORD environment variable must be set")
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
@@ -167,6 +176,10 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 STATICFILES_DIRS = [
     BASE_DIR / "static",
 ]
+
+# Serve static assets (including Django admin CSS) from the app container.
+# This is important when DEBUG=false and there's no dedicated static file server.
+STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
 
 # Media files (uploaded files)
 MEDIA_URL = "/media/"
@@ -209,6 +222,38 @@ LOGOUT_REDIRECT_URL = '/'
 
 # Dataset path configuration
 DATASET_PATH = config('DATASET_PATH', default='/dataset')
+
+# Object storage (S3-compatible, e.g. MinIO/S3)
+# In the "new structure" this becomes the source of truth for all artifacts.
+OBJECT_STORAGE_ENDPOINT_URL = config('OBJECT_STORAGE_ENDPOINT_URL', default='http://minio:9000')
+OBJECT_STORAGE_REGION = config('OBJECT_STORAGE_REGION', default='us-east-1')
+OBJECT_STORAGE_ACCESS_KEY_ID = config('OBJECT_STORAGE_ACCESS_KEY_ID', default='minioadmin')
+OBJECT_STORAGE_SECRET_ACCESS_KEY = config('OBJECT_STORAGE_SECRET_ACCESS_KEY', default='minioadmin')
+OBJECT_STORAGE_BUCKET = config('OBJECT_STORAGE_BUCKET', default='toothfairy4m')
+OBJECT_STORAGE_USE_SSL = config('OBJECT_STORAGE_USE_SSL', default=False, cast=bool)
+OBJECT_STORAGE_VERIFY_SSL = config('OBJECT_STORAGE_VERIFY_SSL', default=True, cast=bool)
+OBJECT_STORAGE_ADDRESSING_STYLE = config('OBJECT_STORAGE_ADDRESSING_STYLE', default='path')
+# Optional prefix inside the bucket (kept empty by default).
+OBJECT_STORAGE_KEY_PREFIX = config('OBJECT_STORAGE_KEY_PREFIX', default='')
+
+# Async jobs (optional)
+# These defaults are safe: if you don't run Celery workers or enqueue tasks,
+# the web app behavior remains unchanged.
+CELERY_BROKER_URL = config('CELERY_BROKER_URL', default='redis://redis:6379/0')
+CELERY_RESULT_BACKEND = config('CELERY_RESULT_BACKEND', default='redis://redis:6379/1')
+CELERY_ACCEPT_CONTENT = ['json']
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_RESULT_SERIALIZER = 'json'
+CELERY_TIMEZONE = config('CELERY_TIMEZONE', default='UTC')
+
+# Route runner tasks to a dedicated queue (typically handled by a runner container)
+CELERY_TASK_ROUTES = {
+    'maxillo.tasks.process_job': {'queue': 'runner'},
+}
+
+# Algorithm container images (per modality slug). Example:
+#   ALGORITHM_IMAGE_MAP='{"cbct":"ghcr.io/acme/cbct:1.2.3","ios":"ghcr.io/acme/ios:4.5.6"}'
+ALGORITHM_IMAGE_MAP = _json.loads(config('ALGORITHM_IMAGE_MAP', default='{}'))
 
 # Logging Configuration
 LOG_LEVEL = config('LOG_LEVEL', default='DEBUG' if DEBUG else 'INFO')

@@ -9,11 +9,6 @@ from .health import health_check
 
 # Jobs
 from .jobs import (
-    get_pending_jobs,
-    get_pending_jobs_compat,
-    mark_job_processing,
-    mark_job_completed_api,
-    mark_job_failed_api,
     get_job_status,
     ProcessingJobListView,
 )
@@ -36,11 +31,6 @@ __all__ = [
     # Health
     'health_check',
     # Jobs
-    'get_pending_jobs',
-    'get_pending_jobs_compat',
-    'mark_job_processing',
-    'mark_job_completed_api',
-    'mark_job_failed_api',
     'get_job_status',
     'ProcessingJobListView',
     # Files

@@ -9,12 +9,7 @@ urlpatterns = [
 
     # Jobs
     path('processing/jobs/', api_views.ProcessingJobListView.as_view(), name='api_processing_jobs'),
-    path('processing/jobs/pending/', api_views.get_pending_jobs_compat, name='api_get_pending_jobs_compat'),
-    path('processing/jobs/pending/<str:job_type>/', api_views.get_pending_jobs, name='api_get_pending_jobs'),
     path('processing/jobs/<int:job_id>/status/', api_views.get_job_status, name='api_get_job_status'),
-    path('processing/jobs/<int:job_id>/processing/', api_views.mark_job_processing, name='api_mark_job_processing'),
-    path('processing/jobs/<int:job_id>/completed/', api_views.mark_job_completed_api, name='api_mark_job_completed'),
-    path('processing/jobs/<int:job_id>/failed/', api_views.mark_job_failed_api, name='api_mark_job_failed'),
 
     # Files
     path('processing/files/', api_views.get_file_registry, name='api_get_file_registry'),
