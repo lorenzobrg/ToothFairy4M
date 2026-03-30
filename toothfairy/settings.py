@@ -246,14 +246,37 @@ CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = config('CELERY_TIMEZONE', default='UTC')
 
-# Route runner tasks to a dedicated queue (typically handled by a runner container)
+# Runner queue routing ("runner allowlisting")
+#
+# The default setup routes everything to the `runner` queue.
+# For distributed/remote runners and "allowlisting", you can route jobs to
+# different queues based on project and/or modality, then have runner nodes
+# subscribe only to the queues they are allowed to execute.
+RUNNER_DEFAULT_QUEUE = config('RUNNER_DEFAULT_QUEUE', default='runner')
+RUNNER_QUEUE_BY_MODALITY = _json.loads(config('RUNNER_QUEUE_BY_MODALITY', default='{}'))
+if not isinstance(RUNNER_QUEUE_BY_MODALITY, dict):
+    RUNNER_QUEUE_BY_MODALITY = {}
+RUNNER_QUEUE_BY_PROJECT = _json.loads(config('RUNNER_QUEUE_BY_PROJECT', default='{}'))
+if not isinstance(RUNNER_QUEUE_BY_PROJECT, dict):
+    RUNNER_QUEUE_BY_PROJECT = {}
+
+# Route runner tasks to a dedicated queue (typically handled by a runner container).
+# Individual enqueues may override this with an explicit queue.
 CELERY_TASK_ROUTES = {
-    'maxillo.tasks.process_job': {'queue': 'runner'},
+    'maxillo.tasks.process_job': {'queue': RUNNER_DEFAULT_QUEUE},
 }
 
 # Algorithm container images (per modality slug). Example:
 #   ALGORITHM_IMAGE_MAP='{"cbct":"ghcr.io/acme/cbct:1.2.3","ios":"ghcr.io/acme/ios:4.5.6"}'
 ALGORITHM_IMAGE_MAP = _json.loads(config('ALGORITHM_IMAGE_MAP', default='{}'))
+if not isinstance(ALGORITHM_IMAGE_MAP, dict):
+    ALGORITHM_IMAGE_MAP = {}
+
+# Dev helper: use the sample in-repo algorithm images.
+# This is opt-in to avoid surprising behavior in production.
+USE_SAMPLE_ALGORITHMS = config('USE_SAMPLE_ALGORITHMS', default=False, cast=bool)
+if USE_SAMPLE_ALGORITHMS:
+    ALGORITHM_IMAGE_MAP.setdefault('cbct', 'toothfairy4m-cbct-sample:latest')
 
 # Logging Configuration
 LOG_LEVEL = config('LOG_LEVEL', default='DEBUG' if DEBUG else 'INFO')
