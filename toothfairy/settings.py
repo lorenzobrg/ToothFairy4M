@@ -223,10 +223,10 @@ LOGOUT_REDIRECT_URL = '/'
 # Dataset path configuration
 DATASET_PATH = config('DATASET_PATH', default='/dataset')
 
-# Object storage (S3-compatible, e.g. MinIO/S3)
+# Object storage (MinIO)
 # In the "new structure" this becomes the source of truth for all artifacts.
 OBJECT_STORAGE_ENDPOINT_URL = config('OBJECT_STORAGE_ENDPOINT_URL', default='http://minio:9000')
-OBJECT_STORAGE_REGION = config('OBJECT_STORAGE_REGION', default='us-east-1')
+OBJECT_STORAGE_REGION = config('OBJECT_STORAGE_REGION', default='')
 OBJECT_STORAGE_ACCESS_KEY_ID = config('OBJECT_STORAGE_ACCESS_KEY_ID', default='minioadmin')
 OBJECT_STORAGE_SECRET_ACCESS_KEY = config('OBJECT_STORAGE_SECRET_ACCESS_KEY', default='minioadmin')
 OBJECT_STORAGE_BUCKET = config('OBJECT_STORAGE_BUCKET', default='toothfairy4m')

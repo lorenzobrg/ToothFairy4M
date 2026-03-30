@@ -2,11 +2,12 @@ import contextlib
 import os
 import tempfile
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import BinaryIO, Dict, Generator, Optional, Tuple
+from urllib.parse import urlparse
 
-import boto3
-from botocore.config import Config
-from botocore.exceptions import ClientError
+from minio import Minio
+from minio.error import S3Error
 from django.conf import settings
 
 
@@ -31,7 +32,7 @@ class ObjectInfo:
 
 
 class ObjectStorage:
-    """Small S3-compatible object storage wrapper.
+    """Small MinIO object storage wrapper.
 
     Uses a single bucket configured via Django settings.
 
@@ -61,19 +62,19 @@ class ObjectStorage:
         self.addressing_style = addressing_style
         self.key_prefix = key_prefix.strip("/")
 
-        self._client = boto3.client(
-            "s3",
-            endpoint_url=self.endpoint_url,
-            region_name=self.region_name,
-            aws_access_key_id=self.access_key_id,
-            aws_secret_access_key=self.secret_access_key,
-            use_ssl=self.use_ssl,
-            verify=self.verify_ssl,
-            config=Config(
-                s3={
-                    "addressing_style": self.addressing_style,
-                }
-            ),
+        if not self.endpoint_url:
+            raise ObjectStorageError("OBJECT_STORAGE_ENDPOINT_URL is not configured")
+
+        parsed = urlparse(self.endpoint_url)
+        if not parsed.scheme or not parsed.netloc:
+            raise ObjectStorageError("OBJECT_STORAGE_ENDPOINT_URL must include scheme and host, e.g. http://minio:9000")
+
+        secure = parsed.scheme == "https" or bool(self.use_ssl)
+        self._client = Minio(
+            parsed.netloc,
+            access_key=self.access_key_id,
+            secret_key=self.secret_access_key,
+            secure=secure,
         )
 
     def normalize_key(self, key: str) -> str:
@@ -87,18 +88,42 @@ class ObjectStorage:
     def head(self, key: str) -> ObjectInfo:
         key_n = self.normalize_key(key)
         try:
-            resp = self._client.head_object(Bucket=self.bucket, Key=key_n)
-        except ClientError as e:
-            code = e.response.get("Error", {}).get("Code")
-            if code in {"404", "NoSuchKey", "NotFound"}:
+            stat = self._client.stat_object(self.bucket, key_n)
+        except S3Error as e:
+            if e.code in {"NoSuchKey", "NotFound"}:
                 raise FileNotFoundError(key) from e
+            if e.code in {"NoSuchBucket"}:
+                raise ObjectStorageError(f"Bucket '{self.bucket}' does not exist") from e
             raise ObjectStorageError(str(e)) from e
         return ObjectInfo(
             key=key,
-            content_length=resp.get("ContentLength"),
-            content_type=resp.get("ContentType"),
-            etag=resp.get("ETag"),
+            content_length=getattr(stat, "size", None),
+            content_type=getattr(stat, "content_type", None),
+            etag=getattr(stat, "etag", None),
         )
+
+    def ensure_bucket_exists(self) -> None:
+        """Ensure the configured bucket exists.
+
+        This is primarily to support local/dev MinIO deployments where the
+        bucket may not exist yet. The operation is idempotent.
+        """
+        try:
+            if self._client.bucket_exists(self.bucket):
+                return
+        except S3Error as e:
+            raise ObjectStorageError(str(e)) from e
+
+        try:
+            # Region is optional on MinIO; keep it only if explicitly configured.
+            if self.region_name:
+                self._client.make_bucket(self.bucket, location=str(self.region_name))
+            else:
+                self._client.make_bucket(self.bucket)
+        except S3Error as e:
+            # Already exists (race) is fine.
+            if e.code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
+                raise ObjectStorageError(str(e)) from e
 
     def exists(self, key: str) -> bool:
         try:
@@ -110,20 +135,18 @@ class ObjectStorage:
     def get(self, key: str) -> Tuple[BinaryIO, ObjectInfo]:
         key_n = self.normalize_key(key)
         try:
-            resp = self._client.get_object(Bucket=self.bucket, Key=key_n)
-        except ClientError as e:
-            code = e.response.get("Error", {}).get("Code")
-            if code in {"404", "NoSuchKey", "NotFound"}:
+            resp = self._client.get_object(self.bucket, key_n)
+        except S3Error as e:
+            if e.code in {"NoSuchKey", "NotFound"}:
                 raise FileNotFoundError(key) from e
             raise ObjectStorageError(str(e)) from e
 
-        info = ObjectInfo(
-            key=key,
-            content_length=resp.get("ContentLength"),
-            content_type=resp.get("ContentType"),
-            etag=resp.get("ETag"),
-        )
-        return resp["Body"], info
+        # Best-effort metadata; stat_object gives stable size/type/etag.
+        try:
+            info = self.head(key)
+        except Exception:
+            info = ObjectInfo(key=key)
+        return resp, info
 
     def iter_bytes(self, key: str, *, chunk_size: int = 1024 * 1024) -> Generator[bytes, None, None]:
         body, _ = self.get(key)
@@ -152,9 +175,17 @@ class ObjectStorage:
         if metadata:
             extra["Metadata"] = {str(k): str(v) for k, v in metadata.items()}
 
+        # Create bucket lazily on first upload.
+        self.ensure_bucket_exists()
         try:
-            self._client.upload_file(local_path, self.bucket, key_n, ExtraArgs=extra or None)
-        except ClientError as e:
+            self._client.fput_object(
+                self.bucket,
+                key_n,
+                local_path,
+                content_type=content_type,
+                metadata=extra.get("Metadata"),
+            )
+        except S3Error as e:
             raise ObjectStorageError(str(e)) from e
 
         return self.head(key)
@@ -174,9 +205,19 @@ class ObjectStorage:
         if metadata:
             extra["Metadata"] = {str(k): str(v) for k, v in metadata.items()}
 
+        self.ensure_bucket_exists()
         try:
-            self._client.upload_fileobj(fileobj, self.bucket, key_n, ExtraArgs=extra or None)
-        except ClientError as e:
+            # length=-1 enables streaming upload with multipart.
+            self._client.put_object(
+                self.bucket,
+                key_n,
+                fileobj,
+                length=-1,
+                part_size=10 * 1024 * 1024,
+                content_type=content_type,
+                metadata=extra.get("Metadata"),
+            )
+        except S3Error as e:
             raise ObjectStorageError(str(e)) from e
 
         return self.head(key)
@@ -184,33 +225,30 @@ class ObjectStorage:
     def delete(self, key: str) -> None:
         key_n = self.normalize_key(key)
         try:
-            self._client.delete_object(Bucket=self.bucket, Key=key_n)
-        except ClientError as e:
+            self._client.remove_object(self.bucket, key_n)
+        except S3Error as e:
             raise ObjectStorageError(str(e)) from e
 
     def list_keys(self, prefix: str) -> Generator[str, None, None]:
         prefix_n = self.normalize_key(prefix)
-        paginator = self._client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix_n):
-            for obj in page.get("Contents", []) or []:
-                key_n = obj.get("Key")
-                if not key_n:
-                    continue
-                # Strip configured key_prefix before returning
-                if self.key_prefix and key_n.startswith(self.key_prefix + "/"):
-                    yield key_n[len(self.key_prefix) + 1 :]
-                else:
-                    yield key_n
+        for obj in self._client.list_objects(self.bucket, prefix=prefix_n, recursive=True):
+            key_n = getattr(obj, "object_name", None)
+            if not key_n:
+                continue
+            if self.key_prefix and key_n.startswith(self.key_prefix + "/"):
+                yield key_n[len(self.key_prefix) + 1 :]
+            else:
+                yield key_n
 
     def presign_get(self, key: str, *, expires_seconds: int = 600) -> str:
         key_n = self.normalize_key(key)
         try:
-            return self._client.generate_presigned_url(
-                ClientMethod="get_object",
-                Params={"Bucket": self.bucket, "Key": key_n},
-                ExpiresIn=int(expires_seconds),
+            return self._client.presigned_get_object(
+                self.bucket,
+                key_n,
+                expires=timedelta(seconds=int(expires_seconds)),
             )
-        except ClientError as e:
+        except S3Error as e:
             raise ObjectStorageError(str(e)) from e
 
 
@@ -246,6 +284,9 @@ def get_object_storage() -> ObjectStorage:
         addressing_style=addressing_style,
         key_prefix=key_prefix,
     )
+
+    # MinIO starts with no buckets; ensure it exists on first use.
+    _storage_singleton.ensure_bucket_exists()
     return _storage_singleton
 
 
@@ -256,9 +297,8 @@ def download_to_tempfile(key: str, *, suffix: str = "") -> Generator[str, None, 
     fd, temp_path = tempfile.mkstemp(prefix="tf_obj_", suffix=suffix)
     os.close(fd)
     try:
-        # boto3 download_file needs normalized key
         key_n = storage.normalize_key(key)
-        storage._client.download_file(storage.bucket, key_n, temp_path)
+        storage._client.fget_object(storage.bucket, key_n, temp_path)
         yield temp_path
     finally:
         with contextlib.suppress(Exception):

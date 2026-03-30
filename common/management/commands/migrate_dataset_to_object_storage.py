@@ -88,7 +88,7 @@ def _rewrite_any(obj: Any, *, dataset_root: str, ensure_uploaded) -> Tuple[Any, 
 
 
 class Command(BaseCommand):
-    help = "Migrate legacy /dataset artifacts to S3-compatible object storage and rewrite DB references."
+    help = "Migrate legacy /dataset artifacts to MinIO object storage and rewrite DB references."
 
     def add_arguments(self, parser):
         parser.add_argument(
