@@ -21,7 +21,7 @@ services:
       LETSENCRYPT_HOST: ${DOMAIN:-}
       LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:-}
     env_file:
-      - .env
+      - ${ENV_FILE:-.env}
     user: "${UID:-1000}:${GID:-1000}"
     restart: unless-stopped
     networks:
@@ -46,25 +46,6 @@ services:
     ports:
       - "${MINIO_EXTERNAL_PORT:-9000}:9000"
       - "${MINIO_CONSOLE_EXTERNAL_PORT:-9001}:9001"
-    restart: unless-stopped
-    networks:
-      - proxy-net
-
-  celery:
-    build: .
-    container_name: celery${DOCKER_SUFFIX:+-${DOCKER_SUFFIX}}
-    command: python -m celery -A toothfairy.celery worker -l info -Q runner,celery
-    env_file:
-      - .env
-    depends_on:
-      redis:
-        condition: service_started
-      db:
-        condition: service_healthy
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-    group_add:
-      - "${DOCKER_GID:-999}"
     restart: unless-stopped
     networks:
       - proxy-net
@@ -97,3 +78,4 @@ volumes:
 
 networks:
   proxy-net:
+    external: true
