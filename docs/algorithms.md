@@ -9,11 +9,16 @@ The runner (Celery worker) is responsible for:
 - Running the container
 - Uploading produced outputs back to MinIO
 
-A reference implementation is provided in [algorithms/cbct_sample/](../algorithms/cbct_sample/).
+A reference implementation is generated via `toothfairy4m-runner` cookiecutter.
+
+The recommended template is the cookiecutter runner repo (`toothfairy4m-runner/`), which scaffolds:
+
+- algorithm `entrypoint.py`
+- external Celery runner (`runner/`) that handles MinIO + Docker + job callbacks
 
 ## Configure which image runs
 
-The mapping from modality → Docker image is configured via `ALGORITHM_IMAGE_MAP`.
+The mapping from modality → Docker image is configured in the **external runner** via `ALGORITHM_IMAGE_MAP`.
 
 Example:
 
@@ -21,11 +26,7 @@ Example:
 ALGORITHM_IMAGE_MAP={"cbct":"ghcr.io/acme/cbct:1.2.3","ios":"ghcr.io/acme/ios:4.5.6"}
 ```
 
-For development you can opt into the in-repo sample CBCT algorithm:
-
-```env
-USE_SAMPLE_ALGORITHMS=1
-```
+This map is no longer required by the ToothFairy4M web container.
 
 ## Filesystem contract
 
@@ -41,6 +42,9 @@ The runner sets these environment variables:
 - `TF_MODALITY`
 - `TF_INPUT_MANIFEST=/work/input/manifest.json`
 - `TF_OUTPUT_MANIFEST=/work/output/manifest.json`
+
+Important: algorithm containers should not call ToothFairy4M APIs and should not handle object storage credentials directly by default.
+All artifact download/upload is done by the external runner.
 
 ## Input manifest format
 

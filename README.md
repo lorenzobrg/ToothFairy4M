@@ -20,15 +20,20 @@ Live instance: [https://toothfairy4m.ing.unimore.it](https://toothfairy4m.ing.un
 
 ## Environment variables
 
-Minimum required for the provided Docker Compose stack:
+Minimum required for the web stack:
 
 - `SECRET_KEY` (Django)
 - `MYSQL_DATABASE`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_ROOT_PASSWORD` (MySQL)
+- `RUNNER_API_TOKENS` (token(s) accepted by runner callback API)
 
 Notes:
 
 - Django accepts either `DB_NAME/DB_USER/DB_PASSWORD` or the `MYSQL_*` variables above.
 - Optional defaults exist for Redis, MinIO, and most other settings; see `.env.example`.
+- Recommended environment files:
+  - `.env.dev.example` for development web stack
+  - `.env.prod.example` for production web stack
+  - `.env.runner.example` for external cookiecutter runner workers
 
 ## Docs
 
@@ -36,22 +41,40 @@ Notes:
 - Writing algorithm containers: `docs/algorithms.md`
 - MinIO / object storage (including distributed MinIO deployments): `docs/minio.md`
 
-## Running preprocessing (Celery + algorithms)
+## Running web stack in dev/prod mode
 
-CBCT/IOS preprocessing runs asynchronously via Celery.
+Development:
 
-- Start the worker (Docker Compose): `docker compose up -d celery`
-- Ensure an algorithm image is configured for the modality via `ALGORITHM_IMAGE_MAP`.
+```bash
+cp .env.dev.example .env.dev
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --env-file .env.dev up -d
+```
 
-### Sample CBCT preprocessor (dev)
+Production:
 
-This repo includes a minimal CBCT algorithm container at `algorithms/cbct_sample/`.
+```bash
+cp .env.prod.example .env.prod
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env.prod up -d
+```
 
-- Build it:
-	- `docker build -t toothfairy4m-cbct-sample:latest algorithms/cbct_sample`
-- Enable it (choose one):
-	- Set `USE_SAMPLE_ALGORITHMS=1` in `.env`, or
-	- Set `ALGORITHM_IMAGE_MAP={"cbct":"toothfairy4m-cbct-sample:latest"}`
+Both modes use distinct container names (`*-dev` vs `*-prod`) and can be isolated by queue and broker configuration.
+
+## Running preprocessing (external Celery runners + algorithms)
+
+CBCT/IOS preprocessing runs asynchronously via **external** Celery workers generated with `toothfairy4m-runner`.
+
+- Web enqueues task `RUNNER_TASK_NAME` (default `toothfairy4m_runner.process_job`).
+- External worker claims/completes/fails jobs via token-protected Runner API.
+- External worker downloads RAW artifacts and uploads processed artifacts in MinIO.
+- Algorithm container only works on `/work/input` and `/work/output`.
+
+Runner startup example:
+
+```bash
+cp .env.runner.example .env.runner
+docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.runners.demo.yml --env-file .env.dev up -d redis minio
+docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.runners.demo.yml --env-file .env.runner up -d runner_ios
+```
 
 ## Contact
 
