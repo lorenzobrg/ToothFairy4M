@@ -1,0 +1,19 @@
+services:
+  web:
+    container_name: web-dev
+    ports:
+      - "${WEB_EXTERNAL_PORT:-8000}:8000"
+
+  redis:
+    container_name: redis-dev
+
+  minio:
+    container_name: minio-dev
+    ports:
+      - "${MINIO_EXTERNAL_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_EXTERNAL_PORT:-9001}:9001"
+
+  db:
+    container_name: db-dev
+    ports:
+      - "${DB_EXTERNAL_PORT:-3306}:3306"
